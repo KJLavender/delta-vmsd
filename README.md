@@ -33,9 +33,26 @@ Throughput of the guest's services (mean of 2 runs):
 4. **Reloading devices that did not change is worth skipping.** Before each load the secondary resets every device. For about 29 of the 36 sections, the incoming bytes are exactly what the secondary would have saved itself, and those sections take about 80% of the load time.
 5. **One device was most of that load time.** On every load, the vapic device (`kvm-tpr-opt`) removed its ROM mapping and added the same mapping back, which costs two memory map rebuilds. Keeping the mapping when nothing moved cuts the secondary's device load from 4.1 ms to 2.1 ms, and the pause from 11.5 ms to 9.7 ms.
 
-Two 10-minute runs under load (Apache, Redis, fio with data verification) followed by a failover passed with the fixes turned on.
+### Second round: one memory map update instead of 23
 
-Also seen, but not changed here: about 0.3 ms of the primary's device save goes into a JSON description of all devices (vmdesc) that COLO never sends.
+Looking at why reset and load were slow led to a more general fix. The reset unmaps every PCI device's memory windows (BARs), ROM aliases and ioeventfds, and the load maps them back, mostly at the same addresses. Each of those steps makes QEMU rebuild its memory map and update KVM: 10 times during the reset and 13 times during the load, on every checkpoint. Patch 0006 runs the reset, the RAM flush and the load inside one memory transaction, so QEMU applies only the net difference once at the end.
+
+This round also turns off vmdesc, a JSON description of all devices that the primary builds on every checkpoint although COLO never sends it (`-machine pc,suppress-vmdesc=on`, no code change).
+
+Same setup, idle guest, 5 ms between checkpoints. This round's control is a bit slower than the first round's, so compare within this table:
+
+| Build | Downtime | Secondary reset | Secondary device load |
+|---|---:|---:|---:|
+| No Nagle | 13.0 ms | 2.6 ms | 4.1 ms |
+| No Nagle + vapic fix + vmdesc off | 10.2 ms | 2.6 ms | 2.1 ms |
+| No Nagle + one transaction | 6.6 ms | 0.6 ms | 0.8 ms |
+| All of the above | 6.2 ms | 0.6 ms | 0.7 ms |
+
+The one transaction takes about 0.12 ms to apply and covers most of what the vapic fix saved, because the vapic cost was this same memory map rebuild. With everything on, Redis (memtier) at 5 ms between checkpoints goes from 4,774 to 7,425 ops/s. Turning off vmdesc cuts the primary's device save from 0.97 ms to 0.61 ms.
+
+The largest step left on the secondary is the disk replication checkpoint (about 2.2 ms).
+
+Three 10-minute runs under load (Apache, Redis, fio with data verification), each followed by a failover, passed: vapic fix alone, no Nagle + vapic fix, and everything together.
 
 ## What is in the repo
 
@@ -46,7 +63,8 @@ Also seen, but not changed here: about 0.3 ms of the primary's device save goes 
 | `scripts/analyze.py` | Turns the traces into `results/summary.md` and CSV files |
 | `scripts/run_*.sh` | The runs behind the numbers above |
 | `scripts/harness/` | `colo.py` (starts, stops and fails over the COLO pair) and `measure.py` (workloads) |
-| `results/` | Summary tables, per-checkpoint CSV, soak test logs |
+| `results/` | First round: summary tables, per-checkpoint CSV, soak test logs |
+| `results/phase2/` | Second round (one transaction, vmdesc off) |
 
 The patches:
 
@@ -57,8 +75,9 @@ The patches:
 | 0003 | Trace each step of a checkpoint on both sides, and per-section stats on the secondary (only while that trace event is on) |
 | 0004 | vapic: keep the ROM mapping when it does not move (turn on with `QEMU_VAPIC_KEEP_ROM=1`) |
 | 0005 | Turn off Nagle on the COLO connection (turn on with `QEMU_COLO_NODELAY=1`) |
+| 0006 | Run the secondary's reset + load in one memory transaction (turn on with `QEMU_COLO_BATCH_MR=1`), and count memory map rebuilds per checkpoint |
 
-0004 and 0005 are switched by environment variables so one binary can be compared with and without them.
+0004 to 0006 are switched by environment variables so one binary can be compared with and without them.
 
 ## How to run it
 
@@ -82,14 +101,14 @@ You need Linux (or WSL2) with KVM, root, and the tools `ab` (apache2-utils) and 
        --epochs 5,100 --workloads idle,ab,memtier8 --reps 3 --duration 30 --out-dir results
    python3 scripts/analyze.py results
    ```
-   `scripts/run_phase1.sh`, `run_phase1b.sh` and `run_throughput.sh` run the full sets. They also wait for and take a host lock (`/root/colo/HOST_BUSY`), because only one COLO pair can run on a host at a time: the pair uses fixed ports, tap devices and the guest IP.
+   `scripts/run_phase1.sh`, `run_phase1b.sh`, `run_throughput.sh` and `run_phase2.sh` run the full sets. They also wait for and take a host lock (`/root/colo/HOST_BUSY`), because only one COLO pair can run on a host at a time: the pair uses fixed ports, tap devices and the guest IP.
 
 The raw trace logs (`results/raw/`, about 85 MB) are not in the repo. The scripts write them again.
 
 ## Limits
 
 - Everything ran on one PC inside WSL2 with nested KVM. Absolute times are higher than on a real server, so compare numbers within a table. The primary and secondary talk over loopback, so a real network would add transfer time.
-- Patches 0004 and 0005 are experiments for this study, not reviewed QEMU changes.
+- Patches 0004 to 0006 are experiments for this study, not reviewed QEMU changes. With 0006 on, device loads see the memory map from before the reset until the transaction ends. That matches the final map unless the guest moved a mapping since the last checkpoint; the soak tests did not hit that case, but it has not been tested on purpose.
 
 ## License
 

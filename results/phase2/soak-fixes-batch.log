@@ -1,0 +1,20 @@
+[01:29:41] both VMs stopped
+[01:29:41] secondary ready
+[01:29:43] COLO running (primary migrate status=colo, secondary={'last-mode': 'none', 'mode': 'secondary', 'reason': 'none'})
+[01:30:00] guest reachable over ssh
+[01:31:20] cycle 1: ok ckpt/5s=50 memtier=True ab=True fio=1 primary=colo secondary=secondary remaining=521s
+[01:32:38] cycle 2: ok ckpt/5s=50 memtier=True ab=True fio=1 primary=colo secondary=secondary remaining=442s
+[01:33:57] cycle 3: ok ckpt/5s=50 memtier=True ab=True fio=1 primary=colo secondary=secondary remaining=363s
+[01:35:15] cycle 4: ok ckpt/5s=50 memtier=True ab=True fio=1 primary=colo secondary=secondary remaining=285s
+[01:36:34] cycle 5: ok ckpt/5s=50 memtier=True ab=True fio=1 primary=colo secondary=secondary remaining=206s
+[01:37:53] cycle 6: ok ckpt/5s=50 memtier=True ab=True fio=1 primary=colo secondary=secondary remaining=127s
+[01:39:11] cycle 7: ok ckpt/5s=50 memtier=True ab=True fio=1 primary=colo secondary=secondary remaining=49s
+[01:40:30] cycle 8: ok ckpt/5s=50 memtier=True ab=True fio=1 primary=colo secondary=secondary remaining=-29s
+[01:40:30] PASS COLO stayed up for 10 min under load cycles=8
+[01:40:36] secondary took over: status=running colo={'last-mode': 'secondary', 'mode': 'none', 'reason': 'request'}
+[01:40:37] PASS redis after failover 
+[01:40:37] PASS file written before failover intact 
+[01:40:47] PASS fio write+verify after failover 
+[01:40:47] PASS apache after failover 200
+[01:40:47] both VMs stopped
+[01:40:47] SOAK PASSED

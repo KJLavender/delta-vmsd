@@ -40,11 +40,15 @@ SEC_KEYS = ["wait_us", "ram_us", "devstate_us", "lock_us", "reset_us", "flush_us
 PRI = re.compile(r"colo_checkpoint_primary_breakdown " + " ".join(f"{k}=(-?\d+)" for k in PRI_KEYS))
 SEC = re.compile(r"colo_checkpoint_secondary_breakdown " + " ".join(f"{k}=(-?\d+)" for k in SEC_KEYS))
 DOWN = re.compile(r"colo_checkpoint_primary vmsd_bytes=(\d+) save_us=-?\d+ downtime_us=(-?\d+)")
+MR = re.compile(r"colo_checkpoint_secondary_mr reset_updates=(\d+) load_updates=(\d+) "
+                r"commit_us=(-?\d+)")
+MR_KEYS = ["reset_updates", "load_updates", "commit_us"]
 SDOWN = re.compile(r"colo_checkpoint_secondary vmsd_bytes=\d+ load_us=-?\d+ downtime_us=(-?\d+)")
 
 BREAKDOWN_FIELDS = (["label", "rep", "epoch_ms", "workload", "checkpoints", "vmsd_bytes",
                      "downtime_us", "s_downtime_us", "metric", "value"]
-                    + [f"p_{k}" for k in PRI_KEYS] + [f"s_{k}" for k in SEC_KEYS])
+                    + [f"p_{k}" for k in PRI_KEYS] + [f"s_{k}" for k in SEC_KEYS]
+                    + [f"s_{k}" for k in MR_KEYS])
 
 
 def guarded_window(patterns, fn):
@@ -68,6 +72,7 @@ def timing_window(workload, duration):
     sec = [m.groups() for m in map(SEC.search, lines["secondary"]) if m]
     down = [m.groups() for m in map(DOWN.search, lines["primary"]) if m]
     sdown = [int(m.group(1)) for m in map(SDOWN.search, lines["secondary"]) if m]
+    mr = [m.groups() for m in map(MR.search, lines["secondary"]) if m]
     row = {"metric": metric, "value": value, "checkpoints": len(down),
            "vmsd_bytes": statistics.fmean(int(b) for b, _ in down) if down else "",
            "downtime_us": statistics.fmean(int(d) for _, d in down) if down else "",
@@ -76,6 +81,8 @@ def timing_window(workload, duration):
         row[f"p_{k}"] = statistics.fmean(int(g[i]) for g in pri) if pri else ""
     for i, k in enumerate(SEC_KEYS):
         row[f"s_{k}"] = statistics.fmean(int(g[i]) for g in sec) if sec else ""
+    for i, k in enumerate(MR_KEYS):
+        row[f"s_{k}"] = statistics.fmean(int(g[i]) for g in mr) if mr else ""
     return row
 
 

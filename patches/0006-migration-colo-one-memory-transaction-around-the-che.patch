@@ -1,0 +1,179 @@
+From 5381e48a1e8afc97a86b700ad7eacbcb91975791 Mon Sep 17 00:00:00 2001
+From: KJLavender <eric040986@gmail.com>
+Date: Sun, 29 Nov 2026 02:51:16 +0800
+Subject: [PATCH] migration/colo: one memory transaction around the checkpoint
+ reset and load (experiment)
+
+The secondary resets the machine before every device-state load.  The
+reset unmaps PCI BARs, ROM aliases and ioeventfds and the load maps them
+back, mostly at the same addresses; each step commits its own memory
+transaction.  Here that was 10 flat view / ioeventfd rebuilds during the
+reset and 13 during the load, every checkpoint.
+
+With QEMU_COLO_BATCH_MR=1 the reset, the RAM cache flush and the device
+load run inside one transaction, so only the net difference is applied
+once at the end (about 0.12 ms).  Device loads see the pre-reset flat
+view while the transaction is open, which matches the final one unless
+the primary's guest moved a mapping since the last checkpoint.
+
+Also count effective commits (memory_region_transaction_commit_updates())
+and trace them per checkpoint as colo_checkpoint_secondary_mr.
+---
+ include/system/memory.h |  6 ++++++
+ migration/colo.c        | 36 +++++++++++++++++++++++++++++++++++-
+ migration/trace-events  |  1 +
+ system/memory.c         | 10 ++++++++++
+ 4 files changed, 52 insertions(+), 1 deletion(-)
+
+diff --git a/include/system/memory.h b/include/system/memory.h
+index 2192fc9bdc..4c02c60f2d 100644
+--- a/include/system/memory.h
++++ b/include/system/memory.h
+@@ -2333,6 +2333,12 @@ void memory_region_transaction_begin(void);
+  */
+ void memory_region_transaction_commit(void);
+ 
++/**
++ * memory_region_transaction_commit_updates: number of commits so far that
++ * rebuilt flat views or ioeventfds (statistics only).
++ */
++uint64_t memory_region_transaction_commit_updates(void);
++
+ /**
+  * memory_listener_register: register callbacks to be called when memory
+  *                           sections are mapped or unmapped into an address
+diff --git a/migration/colo.c b/migration/colo.c
+index 48e73373bd..68ec400906 100644
+--- a/migration/colo.c
++++ b/migration/colo.c
+@@ -32,6 +32,7 @@
+ #include "qapi/qapi-events-migration.h"
+ #include "system/cpus.h"
+ #include "system/runstate.h"
++#include "system/memory.h"
+ #include "net/filter.h"
+ #include "options.h"
+ 
+@@ -591,6 +592,25 @@ static void colo_channel_nodelay(QEMUFile *f)
+     }
+ }
+ 
++/*
++ * The checkpoint reset unmaps PCI BARs, ROM aliases and ioeventfds, and the
++ * device load maps them back, mostly at the same place.  Each of those steps
++ * otherwise commits its own memory transaction (flat view rebuild plus KVM
++ * memslot / ioeventfd updates).  Doing reset, RAM flush and load in one
++ * transaction leaves only the net difference to apply.  Device loads still
++ * see the pre-reset flat view, which matches the final one unless the
++ * primary's guest moved something.  Experimental: QEMU_COLO_BATCH_MR=1.
++ */
++static bool colo_batch_memory_updates(void)
++{
++    static int batch = -1;
++
++    if (batch < 0) {
++        batch = getenv("QEMU_COLO_BATCH_MR") != NULL;
++    }
++    return batch;
++}
++
+ static void colo_process_checkpoint(MigrationState *s)
+ {
+     QIOChannelBuffer *bioc;
+@@ -715,7 +735,9 @@ static void colo_incoming_process_checkpoint(MigrationIncomingState *mis,
+     Error *local_err = NULL;
+     int64_t stop_ts, load_ts, load_us;
+     int64_t lap_ts, wait_us, ram_us, devstate_us, lock_us, reset_us, flush_us;
+-    int64_t repl_us, filters_us, start_us;
++    int64_t repl_us, filters_us, start_us, commit_us;
++    uint64_t updates_ts, reset_updates, load_updates;
++    bool batch = colo_batch_memory_updates();
+     int ret;
+ 
+     bql_lock();
+@@ -791,16 +813,27 @@ static void colo_incoming_process_checkpoint(MigrationIncomingState *mis,
+      * NOTE: qemu_system_reset() calls cpu_synchronize_all_states() for us
+      */
+     qemu_loadvm_colo_stats_begin(bioc);
++    updates_ts = memory_region_transaction_commit_updates();
++    if (batch) {
++        memory_region_transaction_begin();
++    }
+     colo_lap_us(&lap_ts);
+     qemu_system_reset(SHUTDOWN_CAUSE_SNAPSHOT_LOAD);
+     reset_us = colo_lap_us(&lap_ts);
++    reset_updates = memory_region_transaction_commit_updates() - updates_ts;
+     colo_flush_ram_cache();
+     flush_us = colo_lap_us(&lap_ts);
+     load_ts = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
+     ret = qemu_load_device_state(fb, errp);
+     load_us = qemu_clock_get_us(QEMU_CLOCK_REALTIME) - load_ts;
++    load_updates = memory_region_transaction_commit_updates() - updates_ts -
++                   reset_updates;
+     qemu_loadvm_colo_stats_end();
+     colo_lap_us(&lap_ts);
++    if (batch) {
++        memory_region_transaction_commit();
++    }
++    commit_us = colo_lap_us(&lap_ts);
+     if (ret < 0) {
+         vmstate_loading = false;
+         bql_unlock();
+@@ -847,6 +880,7 @@ static void colo_incoming_process_checkpoint(MigrationIncomingState *mis,
+                                               lock_us, reset_us, flush_us,
+                                               load_us, repl_us, filters_us,
+                                               start_us);
++    trace_colo_checkpoint_secondary_mr(reset_updates, load_updates, commit_us);
+ 
+     if (failover_get_state() == FAILOVER_STATUS_RELAUNCH) {
+         return;
+diff --git a/migration/trace-events b/migration/trace-events
+index 15ed99f166..e4c1a9c643 100644
+--- a/migration/trace-events
++++ b/migration/trace-events
+@@ -349,6 +349,7 @@ colo_receive_message(const char *msg) "Receive '%s' message"
+ colo_checkpoint_primary(uint64_t vmsd_bytes, int64_t save_us, int64_t downtime_us) "vmsd_bytes=%" PRIu64 " save_us=%" PRIi64 " downtime_us=%" PRIi64
+ colo_checkpoint_secondary(uint64_t vmsd_bytes, int64_t load_us, int64_t downtime_us) "vmsd_bytes=%" PRIu64 " load_us=%" PRIi64 " downtime_us=%" PRIi64
+ colo_checkpoint_primary_breakdown(int64_t repl_us, int64_t save_us, int64_t ram_us, int64_t send_us, int64_t recv_wait_us, int64_t compare_us, int64_t loaded_wait_us) "repl_us=%" PRIi64 " save_us=%" PRIi64 " ram_us=%" PRIi64 " send_us=%" PRIi64 " recv_wait_us=%" PRIi64 " compare_us=%" PRIi64 " loaded_wait_us=%" PRIi64
++colo_checkpoint_secondary_mr(uint64_t reset_updates, uint64_t load_updates, int64_t commit_us) "reset_updates=%" PRIu64 " load_updates=%" PRIu64 " commit_us=%" PRIi64
+ colo_checkpoint_secondary_breakdown(int64_t wait_us, int64_t ram_us, int64_t devstate_us, int64_t lock_us, int64_t reset_us, int64_t flush_us, int64_t load_us, int64_t repl_us, int64_t filters_us, int64_t start_us) "wait_us=%" PRIi64 " ram_us=%" PRIi64 " devstate_us=%" PRIi64 " lock_us=%" PRIi64 " reset_us=%" PRIi64 " flush_us=%" PRIi64 " load_us=%" PRIi64 " repl_us=%" PRIi64 " filters_us=%" PRIi64 " start_us=%" PRIi64
+ 
+ # colo-failover.c
+diff --git a/system/memory.c b/system/memory.c
+index 5fc36708ec..61e11f6cb7 100644
+--- a/system/memory.c
++++ b/system/memory.c
+@@ -1143,6 +1143,14 @@ void memory_region_transaction_begin(void)
+     ++memory_region_transaction_depth;
+ }
+ 
++/* Commits that rebuilt flat views or ioeventfds; read by COLO stats */
++static uint64_t memory_region_commit_updates;
++
++uint64_t memory_region_transaction_commit_updates(void)
++{
++    return memory_region_commit_updates;
++}
++
+ void memory_region_transaction_commit(void)
+ {
+     AddressSpace *as;
+@@ -1153,6 +1161,7 @@ void memory_region_transaction_commit(void)
+     --memory_region_transaction_depth;
+     if (!memory_region_transaction_depth) {
+         if (memory_region_update_pending) {
++            memory_region_commit_updates++;
+             flatviews_reset();
+ 
+             MEMORY_LISTENER_CALL_GLOBAL(begin, Forward);
+@@ -1165,6 +1174,7 @@ void memory_region_transaction_commit(void)
+             ioeventfd_update_pending = false;
+             MEMORY_LISTENER_CALL_GLOBAL(commit, Forward);
+         } else if (ioeventfd_update_pending) {
++            memory_region_commit_updates++;
+             QTAILQ_FOREACH(as, &address_spaces, address_spaces_link) {
+                 address_space_update_ioeventfds(as);
+             }
+-- 
+2.53.0
+

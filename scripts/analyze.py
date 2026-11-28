@@ -144,10 +144,25 @@ def main(results):
                "s_reset_us", "s_flush_us", "s_load_us", "s_repl_us", "s_filters_us",
                "s_start_us"])
 
+        if bd and "s_reset_updates" in bd[0]:
+            table("## 1d. Secondary: memory map rebuilds per checkpoint (mean)",
+                  "`reset` / `load` = commits that rebuilt the flat views or ioeventfds "
+                  "during the checkpoint reset / device load; with QEMU_COLO_BATCH_MR=1 "
+                  "both are 0 and the one deferred commit takes `commit` µs.",
+                  ["reset rebuilds", "load rebuilds", "commit µs", "reset µs", "dev load µs",
+                   "stopped µs", "primary downtime µs"],
+                  ["s_reset_updates", "s_load_updates", "s_commit_us", "s_reset_us",
+                   "s_load_us", "s_downtime_us", "downtime_us"])
+
     tp_path = os.path.join(results, "throughput", "breakdown.csv")
+    tp = []
     if os.path.exists(tp_path):
         with open(tp_path) as f:
             tp = [r for r in csv.DictReader(f) if r.get("metric")]
+    elif os.path.exists(bd_path):
+        with open(bd_path) as f:
+            tp = [r for r in csv.DictReader(f) if r.get("metric")]
+    if tp:
         tg = defaultdict(list)
         for r in tp:
             tg[(int(r["epoch_ms"]), r["workload"], r["metric"])].append(r)

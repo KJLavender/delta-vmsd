@@ -33,9 +33,26 @@ Guest 裡服務的吞吐量（2 次平均）：
 4. **沒變的裝置不要重新載入，這件事值得做。** secondary 每次載入前會先 reset 所有裝置。36 個 section 裡約 29 個，送來的 bytes 跟 secondary 自己存出來的一模一樣，而這些 section 佔了約 80% 的載入時間。
 5. **載入時間大部分來自同一個裝置。** vapic 裝置（`kvm-tpr-opt`）每次載入都會把自己的 ROM 映射拿掉再加回同一個位置，等於重建兩次記憶體映射。位置沒變就保留映射之後，secondary 的裝置載入從 4.1 ms 降到 2.1 ms，停機從 11.5 ms 降到 9.7 ms。
 
-開著修正跑了兩次 10 分鐘的負載測試（Apache、Redis、fio 加資料驗證），最後再做 failover，兩次都通過。
+### 第二輪：記憶體映射從更新 23 次變成 1 次
 
-另外看到但這裡沒有改的：primary 存裝置狀態時，約 0.3 ms 花在產生一份所有裝置的 JSON 描述（vmdesc），但 COLO 從來不會送出它。
+追 reset 和載入為什麼慢的時候，找到一個更通用的修法。reset 會把每個 PCI 裝置的記憶體窗口（BAR）、ROM 映射和 ioeventfd 拆掉，載入時再裝回去，而且大多裝回原本的位置。每拆或裝一次，QEMU 就要重建一次記憶體映射並通知 KVM：每次 checkpoint 的 reset 會做 10 次，載入會做 13 次。Patch 0006 把 reset、RAM flush 和載入包在同一個記憶體交易裡，QEMU 只在最後套用一次前後真正的差異。
+
+這一輪也關掉了 vmdesc。那是 primary 每次 checkpoint 都會產生、但 COLO 從來不會送出的一份所有裝置的 JSON 描述（`-machine pc,suppress-vmdesc=on`，不用改程式）。
+
+環境相同，guest 閒置，checkpoint 間隔 5 ms。這一輪的對照組比第一輪慢一點，請在這張表裡比較：
+
+| 版本 | 停機時間 | secondary reset | secondary 裝置載入 |
+|---|---:|---:|---:|
+| 關掉 Nagle | 13.0 ms | 2.6 ms | 4.1 ms |
+| 關掉 Nagle + vapic 修正 + 關掉 vmdesc | 10.2 ms | 2.6 ms | 2.1 ms |
+| 關掉 Nagle + 單一交易 | 6.6 ms | 0.6 ms | 0.8 ms |
+| 以上全部 | 6.2 ms | 0.6 ms | 0.7 ms |
+
+最後那一次套用大約 0.12 ms。它也涵蓋了 vapic 修正省下的大部分時間，因為 vapic 的成本正是同一種記憶體映射重建。全部開啟時，checkpoint 間隔 5 ms 下 Redis（memtier）從每秒 4,774 次操作變成 7,425 次。關掉 vmdesc 讓 primary 存裝置狀態的時間從 0.97 ms 降到 0.61 ms。
+
+secondary 現在最大的一步是磁碟 replication 的 checkpoint（約 2.2 ms）。
+
+跑了三次 10 分鐘的負載測試（Apache、Redis、fio 加資料驗證），每次最後都做 failover，三次都通過：只開 vapic 修正、關掉 Nagle + vapic 修正、全部一起開。
 
 ## Repo 內容
 
@@ -46,7 +63,8 @@ Guest 裡服務的吞吐量（2 次平均）：
 | `scripts/analyze.py` | 把 trace 整理成 `results/summary.md` 和 CSV |
 | `scripts/run_*.sh` | 上面那些數字的完整執行流程 |
 | `scripts/harness/` | `colo.py`（啟動、關閉 COLO 和 failover）、`measure.py`（workload） |
-| `results/` | 彙整表、每次 checkpoint 的 CSV、負載測試的 log |
+| `results/` | 第一輪：彙整表、每次 checkpoint 的 CSV、負載測試的 log |
+| `results/phase2/` | 第二輪（單一交易、關掉 vmdesc） |
 
 各個 patch：
 
@@ -57,8 +75,9 @@ Guest 裡服務的吞吐量（2 次平均）：
 | 0003 | 記錄兩邊 checkpoint 的每一個步驟，以及 secondary 上每個 section 的統計（只有在那個 trace event 打開時才做） |
 | 0004 | vapic：ROM 位置沒變就保留映射（用 `QEMU_VAPIC_KEEP_ROM=1` 打開） |
 | 0005 | COLO 連線關掉 Nagle（用 `QEMU_COLO_NODELAY=1` 打開） |
+| 0006 | secondary 的 reset + 載入包成單一記憶體交易（用 `QEMU_COLO_BATCH_MR=1` 打開），並記錄每次 checkpoint 重建記憶體映射的次數 |
 
-0004 和 0005 用環境變數開關，這樣同一個 binary 就能比較有開和沒開的差別。
+0004 到 0006 用環境變數開關，這樣同一個 binary 就能比較有開和沒開的差別。
 
 ## 怎麼跑
 
@@ -82,14 +101,14 @@ Guest 裡服務的吞吐量（2 次平均）：
        --epochs 5,100 --workloads idle,ab,memtier8 --reps 3 --duration 30 --out-dir results
    python3 scripts/analyze.py results
    ```
-   `scripts/run_phase1.sh`、`run_phase1b.sh`、`run_throughput.sh` 會跑完整的組合。它們也會等待並取得 host 鎖（`/root/colo/HOST_BUSY`），因為一台機器同時只能跑一組 COLO：這組 VM 用的是固定的 port、tap 裝置和 guest IP。
+   `scripts/run_phase1.sh`、`run_phase1b.sh`、`run_throughput.sh`、`run_phase2.sh` 會跑完整的組合。它們也會等待並取得 host 鎖（`/root/colo/HOST_BUSY`），因為一台機器同時只能跑一組 COLO：這組 VM 用的是固定的 port、tap 裝置和 guest IP。
 
 原始 trace log（`results/raw/`，約 85 MB）沒有放進 repo，重跑腳本就會重新產生。
 
 ## 限制
 
 - 全部在一台電腦的 WSL2 巢狀 KVM 裡跑，絕對時間會比真正的伺服器高，請在同一張表裡比較。primary 和 secondary 之間走 loopback，換成真實網路會多出傳輸時間。
-- Patch 0004、0005 是這個研究用的實驗，不是經過 QEMU 審查的修改。
+- Patch 0004 到 0006 是這個研究用的實驗，不是經過 QEMU 審查的修改。開啟 0006 時，交易結束前裝置載入看到的是 reset 之前的記憶體映射。只要 guest 在兩次 checkpoint 之間沒有搬動映射，這跟最後的映射一樣；負載測試沒遇到例外，但這種情況還沒有刻意測過。
 
 ## 授權
 
