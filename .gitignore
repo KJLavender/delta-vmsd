@@ -1,0 +1,17 @@
+# planning notes stay local
+PLAN.md
+PLANS.md
+plan.md
+*-plan.md
+*_plan.md
+PLAN-*.md
+plans/
+
+# raw per-checkpoint trace logs (~85 MB); rerun the scripts to regenerate
+results/raw/
+
+# run logs of the pipeline scripts
+results-*.log
+
+__pycache__/
+*.pyc

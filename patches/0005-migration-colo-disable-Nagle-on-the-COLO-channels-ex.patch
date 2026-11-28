@@ -1,0 +1,62 @@
+From 7b5bf61142a13e1acc05c2de9ac60dce9f234042 Mon Sep 17 00:00:00 2001
+From: KJLavender <eric040986@gmail.com>
+Date: Sat, 28 Nov 2026 09:10:06 +0800
+Subject: [PATCH 5/5] migration/colo: disable Nagle on the COLO channels
+ (experiment)
+
+Only multifd turns TCP_NODELAY on.  COLO sends small control messages on
+the main migration channel and its return path and waits for each one;
+with Nagle on, VMSTATE_LOADED waits behind the unacked VMSTATE_RECEIVED
+until the primary's delayed ACK, so every checkpoint stopped the primary
+for ~44 ms whatever the device count or epoch.  Gated by
+QEMU_COLO_NODELAY=1 for A/B runs.
+---
+ migration/colo.c | 18 ++++++++++++++++++
+ 1 file changed, 18 insertions(+)
+
+diff --git a/migration/colo.c b/migration/colo.c
+index cca460417b..48e73373bd 100644
+--- a/migration/colo.c
++++ b/migration/colo.c
+@@ -577,6 +577,20 @@ static void colo_compare_notify_checkpoint(Notifier *notifier, void *data)
+     colo_checkpoint_notify();
+ }
+ 
++/*
++ * COLO exchanges small control messages (CHECKPOINT_REPLY, VMSTATE_RECEIVED,
++ * VMSTATE_LOADED) on the migration channel and waits for each one.  With
++ * Nagle on, a message written while the previous one is still unacked is
++ * held until the peer's delayed ACK, up to ~40 ms on Linux.  Experimental:
++ * QEMU_COLO_NODELAY=1 disables Nagle on the COLO channels.
++ */
++static void colo_channel_nodelay(QEMUFile *f)
++{
++    if (f && getenv("QEMU_COLO_NODELAY")) {
++        qio_channel_set_delay(qemu_file_get_ioc(f), false);
++    }
++}
++
+ static void colo_process_checkpoint(MigrationState *s)
+ {
+     QIOChannelBuffer *bioc;
+@@ -586,6 +600,8 @@ static void colo_process_checkpoint(MigrationState *s)
+ 
+     assert(s->rp_state.from_dst_file);
+     assert(!s->rp_state.rp_thread_created);
++    colo_channel_nodelay(s->to_dst_file);
++    colo_channel_nodelay(s->rp_state.from_dst_file);
+     if (get_colo_mode() != COLO_MODE_PRIMARY) {
+         error_report("COLO mode must be COLO_MODE_PRIMARY");
+         return;
+@@ -897,6 +913,8 @@ static void *colo_process_incoming_thread(void *opaque)
+                       MIGRATION_STATUS_COLO);
+ 
+     assert(mis->to_src_file);
++    colo_channel_nodelay(mis->to_src_file);
++    colo_channel_nodelay(mis->from_src_file);
+     if (get_colo_mode() != COLO_MODE_SECONDARY) {
+         error_report("COLO mode must be COLO_MODE_SECONDARY");
+         return NULL;
+-- 
+2.53.0
+

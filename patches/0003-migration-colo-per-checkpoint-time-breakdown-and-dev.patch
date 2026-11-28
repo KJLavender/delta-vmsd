@@ -1,0 +1,516 @@
+From 510fbe8fe382cee6cbc32defb9583f1f7d35db28 Mon Sep 17 00:00:00 2001
+From: KJLavender <eric040986@gmail.com>
+Date: Sat, 28 Nov 2026 09:10:06 +0800
+Subject: [PATCH 3/5] migration/colo: per-checkpoint time breakdown and
+ device-state stats
+
+Measurement-only instrumentation for the delta device state study.
+
+- colo_checkpoint_primary_breakdown / colo_checkpoint_secondary_breakdown
+  split each checkpoint's stop time into its steps.
+- colo_section_stats (secondary, only while the event is enabled) reports
+  per device section: whether the incoming bytes equal what the secondary
+  saved before the checkpoint reset, how they differ from the previous
+  checkpoint (changed bytes, XBZRLE size in 4 KiB chunks), whether a save
+  right after the load reproduces them, and the load time.
+- qemu_file_buffered_input() to locate a section inside the COLO buffer.
+---
+ migration/colo.c       |  44 ++++++++++
+ migration/qemu-file.c  |   9 ++
+ migration/qemu-file.h  |   1 +
+ migration/savevm.c     | 192 ++++++++++++++++++++++++++++++++++++++++-
+ migration/savevm.h     |   3 +
+ migration/trace-events |   3 +
+ 6 files changed, 251 insertions(+), 1 deletion(-)
+
+diff --git a/migration/colo.c b/migration/colo.c
+index 7f3720e71f..cca460417b 100644
+--- a/migration/colo.c
++++ b/migration/colo.c
+@@ -404,6 +404,16 @@ static uint64_t colo_receive_message_value(QEMUFile *f, uint32_t expect_msg,
+     return value;
+ }
+ 
++/* Microseconds since *@ts; moves *@ts to now. */
++static int64_t colo_lap_us(int64_t *ts)
++{
++    int64_t now = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
++    int64_t lap = now - *ts;
++
++    *ts = now;
++    return lap;
++}
++
+ static int colo_do_checkpoint_transaction(MigrationState *s,
+                                           QIOChannelBuffer *bioc,
+                                           QEMUFile *fb)
+@@ -411,6 +421,8 @@ static int colo_do_checkpoint_transaction(MigrationState *s,
+     Error *local_err = NULL;
+     MigPendingData pending = {};
+     int64_t stop_ts, save_ts, save_us;
++    int64_t lap_ts, repl_us, ram_us, send_us, recv_wait_us, compare_us;
++    int64_t loaded_wait_us;
+     int ret = -1;
+ 
+     colo_send_message(s->to_dst_file, COLO_MESSAGE_CHECKPOINT_REQUEST,
+@@ -445,12 +457,14 @@ static int colo_do_checkpoint_transaction(MigrationState *s,
+         goto out;
+     }
+     bql_lock();
++    lap_ts = stop_ts;
+ 
+     replication_do_checkpoint_all(&local_err);
+     if (local_err) {
+         bql_unlock();
+         goto out;
+     }
++    repl_us = colo_lap_us(&lap_ts);
+ 
+     colo_send_message(s->to_dst_file, COLO_MESSAGE_VMSTATE_SEND, &local_err);
+     if (local_err) {
+@@ -466,6 +480,8 @@ static int colo_do_checkpoint_transaction(MigrationState *s,
+         bql_unlock();
+         goto out;
+     }
++    /* RAM time below includes the final dirty bitmap sync */
++    colo_lap_us(&lap_ts);
+ 
+     if (migrate_auto_converge()) {
+         mig_throttle_counter_reset();
+@@ -491,6 +507,7 @@ static int colo_do_checkpoint_transaction(MigrationState *s,
+     qemu_savevm_state_complete_precopy_iterable(s->to_dst_file, false);
+     qemu_savevm_state_end(s->to_dst_file);
+     bql_unlock();
++    ram_us = colo_lap_us(&lap_ts);
+ 
+     /*
+      * We need the size of the VMstate data in Secondary side,
+@@ -512,24 +529,28 @@ static int colo_do_checkpoint_transaction(MigrationState *s,
+     if (ret < 0) {
+         goto out;
+     }
++    send_us = colo_lap_us(&lap_ts);
+ 
+     colo_receive_check_message(s->rp_state.from_dst_file,
+                        COLO_MESSAGE_VMSTATE_RECEIVED, &local_err);
+     if (local_err) {
+         goto out;
+     }
++    recv_wait_us = colo_lap_us(&lap_ts);
+ 
+     qemu_event_reset(&s->colo_checkpoint_event);
+     colo_notify_compares_event(NULL, COLO_EVENT_CHECKPOINT, &local_err);
+     if (local_err) {
+         goto out;
+     }
++    compare_us = colo_lap_us(&lap_ts);
+ 
+     colo_receive_check_message(s->rp_state.from_dst_file,
+                        COLO_MESSAGE_VMSTATE_LOADED, &local_err);
+     if (local_err) {
+         goto out;
+     }
++    loaded_wait_us = colo_lap_us(&lap_ts);
+ 
+     ret = 0;
+ 
+@@ -540,6 +561,9 @@ static int colo_do_checkpoint_transaction(MigrationState *s,
+     trace_colo_checkpoint_primary(bioc->usage, save_us,
+                                   qemu_clock_get_us(QEMU_CLOCK_REALTIME) -
+                                   stop_ts);
++    trace_colo_checkpoint_primary_breakdown(repl_us, save_us, ram_us, send_us,
++                                            recv_wait_us, compare_us,
++                                            loaded_wait_us);
+ 
+ out:
+     if (local_err) {
+@@ -674,6 +698,8 @@ static void colo_incoming_process_checkpoint(MigrationIncomingState *mis,
+     uint64_t value;
+     Error *local_err = NULL;
+     int64_t stop_ts, load_ts, load_us;
++    int64_t lap_ts, wait_us, ram_us, devstate_us, lock_us, reset_us, flush_us;
++    int64_t repl_us, filters_us, start_us;
+     int ret;
+ 
+     bql_lock();
+@@ -697,10 +723,13 @@ static void colo_incoming_process_checkpoint(MigrationIncomingState *mis,
+         return;
+     }
+ 
++    lap_ts = stop_ts;
++    wait_us = colo_lap_us(&lap_ts);
+     ret = qemu_loadvm_state_main(mis->from_src_file, mis, errp);
+     if (ret < 0) {
+         return;
+     }
++    ram_us = colo_lap_us(&lap_ts);
+ 
+     value = colo_receive_message_value(mis->from_src_file,
+                              COLO_MESSAGE_VMSTATE_SIZE, &local_err);
+@@ -726,6 +755,7 @@ static void colo_incoming_process_checkpoint(MigrationIncomingState *mis,
+     }
+     bioc->usage = total_size;
+     qio_channel_io_seek(QIO_CHANNEL(bioc), 0, 0, NULL);
++    devstate_us = colo_lap_us(&lap_ts);
+ 
+     colo_send_message(mis->to_src_file, COLO_MESSAGE_VMSTATE_RECEIVED,
+                  &local_err);
+@@ -735,6 +765,7 @@ static void colo_incoming_process_checkpoint(MigrationIncomingState *mis,
+     }
+ 
+     bql_lock();
++    lock_us = colo_lap_us(&lap_ts);
+     vmstate_loading = true;
+     /*
+      * With colo we load device vmstate during each checkpoint, on top of
+@@ -743,11 +774,17 @@ static void colo_incoming_process_checkpoint(MigrationIncomingState *mis,
+      *
+      * NOTE: qemu_system_reset() calls cpu_synchronize_all_states() for us
+      */
++    qemu_loadvm_colo_stats_begin(bioc);
++    colo_lap_us(&lap_ts);
+     qemu_system_reset(SHUTDOWN_CAUSE_SNAPSHOT_LOAD);
++    reset_us = colo_lap_us(&lap_ts);
+     colo_flush_ram_cache();
++    flush_us = colo_lap_us(&lap_ts);
+     load_ts = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
+     ret = qemu_load_device_state(fb, errp);
+     load_us = qemu_clock_get_us(QEMU_CLOCK_REALTIME) - load_ts;
++    qemu_loadvm_colo_stats_end();
++    colo_lap_us(&lap_ts);
+     if (ret < 0) {
+         vmstate_loading = false;
+         bql_unlock();
+@@ -770,8 +807,10 @@ static void colo_incoming_process_checkpoint(MigrationIncomingState *mis,
+         bql_unlock();
+         return;
+     }
++    repl_us = colo_lap_us(&lap_ts);
+     /* Notify all filters of all NIC to do checkpoint */
+     colo_notify_filters_event(COLO_EVENT_CHECKPOINT, &local_err);
++    filters_us = colo_lap_us(&lap_ts);
+ 
+     if (local_err) {
+         error_propagate(errp, local_err);
+@@ -783,10 +822,15 @@ static void colo_incoming_process_checkpoint(MigrationIncomingState *mis,
+     vmstate_loading = false;
+     vm_start();
+     bql_unlock();
++    start_us = colo_lap_us(&lap_ts);
+     trace_colo_vm_state_change("stop", "run");
+     trace_colo_checkpoint_secondary(bioc->usage, load_us,
+                                     qemu_clock_get_us(QEMU_CLOCK_REALTIME) -
+                                     stop_ts);
++    trace_colo_checkpoint_secondary_breakdown(wait_us, ram_us, devstate_us,
++                                              lock_us, reset_us, flush_us,
++                                              load_us, repl_us, filters_us,
++                                              start_us);
+ 
+     if (failover_get_state() == FAILOVER_STATUS_RELAUNCH) {
+         return;
+diff --git a/migration/qemu-file.c b/migration/qemu-file.c
+index eb0d63d54b..f54d66e322 100644
+--- a/migration/qemu-file.c
++++ b/migration/qemu-file.c
+@@ -618,6 +618,15 @@ void qemu_file_skip(QEMUFile *f, int size)
+     }
+ }
+ 
++/*
++ * Bytes already fetched from the channel but not consumed yet; subtract from
++ * the channel offset to get the logical read position.
++ */
++size_t qemu_file_buffered_input(QEMUFile *f)
++{
++    return f->buf_size - f->buf_index;
++}
++
+ /*
+  * Read 'size' bytes from file (at 'offset') without moving the
+  * pointer and set 'buf' to point to that data.
+diff --git a/migration/qemu-file.h b/migration/qemu-file.h
+index 8f824c124d..0df5d593a2 100644
+--- a/migration/qemu-file.h
++++ b/migration/qemu-file.h
+@@ -63,6 +63,7 @@ size_t coroutine_mixed_fn qemu_get_buffer_in_place(QEMUFile *f, uint8_t **buf, s
+  */
+ int coroutine_mixed_fn qemu_peek_byte(QEMUFile *f, int offset);
+ void qemu_file_skip(QEMUFile *f, int size);
++size_t qemu_file_buffered_input(QEMUFile *f);
+ int qemu_file_get_error_obj_any(QEMUFile *f1, QEMUFile *f2, Error **errp);
+ void qemu_file_set_error_obj(QEMUFile *f, int ret, Error *err);
+ int qemu_file_get_error_obj(QEMUFile *f, Error **errp);
+diff --git a/migration/savevm.c b/migration/savevm.c
+index e1b707dda6..275cdf2f94 100644
+--- a/migration/savevm.c
++++ b/migration/savevm.c
+@@ -39,6 +39,7 @@
+ #include "migration/channel-block.h"
+ #include "multifd.h"
+ #include "ram.h"
++#include "xbzrle.h"
+ #include "qemu-file.h"
+ #include "savevm.h"
+ #include "postcopy-ram.h"
+@@ -2671,13 +2672,194 @@ static bool check_section_footer(QEMUFile *f, SaveStateEntry *se)
+     return true;
+ }
+ 
++/*
++ * COLO delta-state study (measurement only, used for the thesis follow-up).
++ *
++ * While the colo_section_stats trace event is enabled, the secondary records
++ * for every device section of a checkpoint:
++ *  - self_match: the incoming bytes equal what this side would have saved
++ *    right before the checkpoint reset, i.e. reset + load of the section
++ *    could have been skipped;
++ *  - unchanged / diff_bytes / xbzrle_len: how the section differs from the
++ *    primary's bytes at the previous checkpoint, i.e. what a delta transfer
++ *    would send;
++ *  - roundtrip: saving right after the load reproduces the incoming bytes
++ *    (-1: skipped, because a pre_save hook could change the state that was
++ *    just loaded, e.g. kvmclock re-reading the clock from KVM).
++ * The extra saves make checkpoints slower, so timings must come from runs
++ * with the event disabled.
++ */
++typedef struct ColoSectionStats {
++    GByteArray *self;   /* saved on this side before the reset */
++    uint8_t *prev;      /* primary's bytes at the previous checkpoint */
++    size_t prev_len;
++} ColoSectionStats;
++
++#define COLO_STATS_XBZRLE_CHUNK 4096
++
++static GHashTable *colo_stats;  /* SaveStateEntry * -> ColoSectionStats * */
++static QIOChannelBuffer *colo_stats_bioc;
++
++static ColoSectionStats *colo_stats_get(SaveStateEntry *se)
++{
++    ColoSectionStats *s;
++
++    if (!colo_stats) {
++        colo_stats = g_hash_table_new(NULL, NULL);
++    }
++    s = g_hash_table_lookup(colo_stats, se);
++    if (!s) {
++        s = g_new0(ColoSectionStats, 1);
++        g_hash_table_insert(colo_stats, se, s);
++    }
++    return s;
++}
++
++/* Section payload only, without header and footer, as the primary sends it */
++static GByteArray *colo_stats_save_data(SaveStateEntry *se)
++{
++    QIOChannelBuffer *bioc = qio_channel_buffer_new(4096);
++    QEMUFile *f = qemu_file_new_output(QIO_CHANNEL(bioc));
++    GByteArray *out = NULL;
++    Error *err = NULL;
++    bool ok = true;
++
++    object_unref(OBJECT(bioc));
++    if (se->vmsd) {
++        ok = vmstate_save_vmsd(f, se->vmsd, se->opaque, NULL, &err);
++    } else {
++        se->ops->save_state(f, se->opaque);
++    }
++    qemu_fflush(f);
++    if (ok && !qemu_file_get_error(f)) {
++        out = g_byte_array_sized_new(bioc->usage);
++        g_byte_array_append(out, bioc->data, bioc->usage);
++    }
++    error_free(err);
++    qemu_fclose(f);
++    return out;
++}
++
++/*
++ * Called by the COLO secondary before the checkpoint reset; @bioc is the
++ * buffer the device state is about to be loaded from.
++ */
++void qemu_loadvm_colo_stats_begin(QIOChannelBuffer *bioc)
++{
++    SaveStateEntry *se;
++
++    colo_stats_bioc = NULL;
++    if (!trace_event_get_state_backends(TRACE_COLO_SECTION_STATS)) {
++        return;
++    }
++
++    cpu_synchronize_all_states();
++    QTAILQ_FOREACH(se, &savevm_state.handlers, entry) {
++        ColoSectionStats *s;
++
++        if ((!se->ops || !se->ops->save_state) && !se->vmsd) {
++            continue;
++        }
++        if (se->vmsd && !vmstate_section_needed(se->vmsd, se->opaque)) {
++            continue;
++        }
++        s = colo_stats_get(se);
++        if (s->self) {
++            g_byte_array_unref(s->self);
++        }
++        s->self = colo_stats_save_data(se);
++    }
++    colo_stats_bioc = bioc;
++}
++
++void qemu_loadvm_colo_stats_end(void)
++{
++    colo_stats_bioc = NULL;
++}
++
++static size_t colo_stats_pos(QEMUFile *f)
++{
++    return colo_stats_bioc->offset - qemu_file_buffered_input(f);
++}
++
++static void colo_stats_section(SaveStateEntry *se, QEMUFile *f, size_t start,
++                               int64_t load_ns)
++{
++    ColoSectionStats *s = colo_stats_get(se);
++    uint8_t *data = colo_stats_bioc->data + start;
++    size_t len = colo_stats_pos(f) - start;
++    /* xbzrle wants long-aligned buffers and a long-multiple length */
++    size_t alen = ROUND_UP(len, sizeof(long));
++    bool can_roundtrip = se->vmsd && !se->vmsd->pre_save;
++    GByteArray *after = can_roundtrip ? colo_stats_save_data(se) : NULL;
++    bool self_match;
++    int roundtrip = -1, unchanged = -1, xbzrle_len = -1;
++    uint32_t diff_bytes = len;
++    int64_t xbzrle_ns = 0;
++    uint8_t *cur;
++    size_t i;
++
++    self_match = s->self && s->self->len == len &&
++                 !memcmp(s->self->data, data, len);
++    if (can_roundtrip) {
++        roundtrip = after && after->len == len &&
++                    !memcmp(after->data, data, len);
++    }
++
++    cur = g_malloc0(MAX(alen, sizeof(long)));
++    memcpy(cur, data, len);
++    if (s->prev && s->prev_len == len) {
++        uint8_t dst[COLO_STATS_XBZRLE_CHUNK + 16];
++        size_t off, n;
++        int64_t t;
++        int r;
++
++        diff_bytes = 0;
++        for (i = 0; i < len; i++) {
++            diff_bytes += s->prev[i] != cur[i];
++        }
++        unchanged = diff_bytes == 0;
++        /*
++         * Encode page-sized chunks like RAM does: the run lengths are
++         * written with uleb128_encode_small(), which asserts they fit in
++         * 14 bits.  A chunk whose encoding is not smaller is sent raw.
++         */
++        t = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
++        xbzrle_len = 0;
++        for (off = 0; off < alen; off += n) {
++            n = MIN(COLO_STATS_XBZRLE_CHUNK, alen - off);
++            r = xbzrle_encode_buffer(s->prev + off, cur + off, n, dst, n);
++            xbzrle_len += r < 0 ? n : r;
++        }
++        xbzrle_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - t;
++    }
++
++    trace_colo_section_stats(se->idstr, se->instance_id, len, self_match,
++                             roundtrip, unchanged, diff_bytes, xbzrle_len,
++                             xbzrle_ns, load_ns);
++
++    g_free(s->prev);
++    s->prev = cur;
++    s->prev_len = len;
++    if (s->self) {
++        g_byte_array_unref(s->self);
++        s->self = NULL;
++    }
++    if (after) {
++        g_byte_array_unref(after);
++    }
++}
++
+ static int
+ qemu_loadvm_section_start_full(QEMUFile *f, uint8_t type, Error **errp)
+ {
+     ERRP_GUARD();
+     bool trace_downtime = (type == QEMU_VM_SECTION_FULL);
++    bool colo_stats_on = type == QEMU_VM_SECTION_FULL && colo_stats_bioc &&
++                         qemu_file_get_ioc(f) == QIO_CHANNEL(colo_stats_bioc);
+     uint32_t instance_id, version_id, section_id;
+-    int64_t start_ts, end_ts;
++    int64_t start_ts, end_ts, load_ns = 0;
++    size_t data_start = 0;
+     SaveStateEntry *se;
+     char idstr[256];
+     int ret;
+@@ -2728,6 +2910,10 @@ qemu_loadvm_section_start_full(QEMUFile *f, uint8_t type, Error **errp)
+     if (trace_downtime) {
+         start_ts = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
+     }
++    if (colo_stats_on) {
++        data_start = colo_stats_pos(f);
++        load_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
++    }
+ 
+     ret = vmstate_load(f, se, errp);
+     if (ret < 0) {
+@@ -2737,6 +2923,10 @@ qemu_loadvm_section_start_full(QEMUFile *f, uint8_t type, Error **errp)
+         return ret;
+     }
+ 
++    if (colo_stats_on) {
++        load_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - load_ns;
++        colo_stats_section(se, f, data_start, load_ns);
++    }
+     if (trace_downtime) {
+         end_ts = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
+         trace_vmstate_downtime_load("non-iterable", se->idstr,
+diff --git a/migration/savevm.h b/migration/savevm.h
+index f7dcdd7d1b..547f97648f 100644
+--- a/migration/savevm.h
++++ b/migration/savevm.h
+@@ -15,6 +15,7 @@
+ #define MIGRATION_SAVEVM_H
+ 
+ #include "migration/register.h"
++#include "io/channel-buffer.h"
+ 
+ #define QEMU_VM_FILE_MAGIC           0x5145564d
+ #define QEMU_VM_FILE_VERSION_COMPAT  0x00000002
+@@ -80,5 +81,7 @@ int qemu_savevm_state_non_iterable_early(QEMUFile *f,
+                                          Error **errp);
+ bool qemu_loadvm_load_state_buffer(const char *idstr, uint32_t instance_id,
+                                    char *buf, size_t len, Error **errp);
++void qemu_loadvm_colo_stats_begin(QIOChannelBuffer *bioc);
++void qemu_loadvm_colo_stats_end(void);
+ 
+ #endif
+diff --git a/migration/trace-events b/migration/trace-events
+index dfc6da96e5..15ed99f166 100644
+--- a/migration/trace-events
++++ b/migration/trace-events
+@@ -49,6 +49,7 @@ vmstate_save(const char *idstr, const char *vmsd_name) "%s, %s"
+ vmstate_load(const char *idstr, const char *vmsd_name) "%s, %s"
+ vmstate_downtime_save(const char *type, const char *idstr, uint32_t instance_id, int64_t downtime) "type=%s idstr=%s instance_id=%d downtime=%"PRIi64
+ vmstate_downtime_load(const char *type, const char *idstr, uint32_t instance_id, int64_t downtime) "type=%s idstr=%s instance_id=%d downtime=%"PRIi64
++colo_section_stats(const char *idstr, uint32_t instance_id, uint64_t len, bool self_match, int roundtrip, int unchanged, uint32_t diff_bytes, int xbzrle_len, int64_t xbzrle_ns, int64_t load_ns) "idstr=%s instance_id=%u len=%" PRIu64 " self_match=%d roundtrip=%d unchanged=%d diff_bytes=%u xbzrle_len=%d xbzrle_ns=%" PRIi64 " load_ns=%" PRIi64
+ vmstate_downtime_checkpoint(const char *checkpoint) "%s"
+ postcopy_pause_incoming(void) ""
+ postcopy_pause_incoming_continued(void) ""
+@@ -347,6 +348,8 @@ colo_send_message(const char *msg) "Send '%s' message"
+ colo_receive_message(const char *msg) "Receive '%s' message"
+ colo_checkpoint_primary(uint64_t vmsd_bytes, int64_t save_us, int64_t downtime_us) "vmsd_bytes=%" PRIu64 " save_us=%" PRIi64 " downtime_us=%" PRIi64
+ colo_checkpoint_secondary(uint64_t vmsd_bytes, int64_t load_us, int64_t downtime_us) "vmsd_bytes=%" PRIu64 " load_us=%" PRIi64 " downtime_us=%" PRIi64
++colo_checkpoint_primary_breakdown(int64_t repl_us, int64_t save_us, int64_t ram_us, int64_t send_us, int64_t recv_wait_us, int64_t compare_us, int64_t loaded_wait_us) "repl_us=%" PRIi64 " save_us=%" PRIi64 " ram_us=%" PRIi64 " send_us=%" PRIi64 " recv_wait_us=%" PRIi64 " compare_us=%" PRIi64 " loaded_wait_us=%" PRIi64
++colo_checkpoint_secondary_breakdown(int64_t wait_us, int64_t ram_us, int64_t devstate_us, int64_t lock_us, int64_t reset_us, int64_t flush_us, int64_t load_us, int64_t repl_us, int64_t filters_us, int64_t start_us) "wait_us=%" PRIi64 " ram_us=%" PRIi64 " devstate_us=%" PRIi64 " lock_us=%" PRIi64 " reset_us=%" PRIi64 " flush_us=%" PRIi64 " load_us=%" PRIi64 " repl_us=%" PRIi64 " filters_us=%" PRIi64 " start_us=%" PRIi64
+ 
+ # colo-failover.c
+ colo_failover_set_state(const char *new_state) "new state %s"
+-- 
+2.53.0
+

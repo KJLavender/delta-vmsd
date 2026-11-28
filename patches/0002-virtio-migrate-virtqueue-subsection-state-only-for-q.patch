@@ -1,0 +1,182 @@
+From c3c4e1f8a4dbdb90a32d28b00d708ad9fd621bb3 Mon Sep 17 00:00:00 2001
+From: KJLavender <eric040986@gmail.com>
+Date: Sat, 28 Nov 2026 01:16:54 +0800
+Subject: [PATCH 2/5] virtio: migrate virtqueue subsection state only for
+ queues in use
+
+The virtio/virtqueues and virtio/packed_virtqueues subsections always
+carry VIRTIO_QUEUE_MAX (1024) entries, although virtio_save() and
+virtio_load() only handle the queues before the first one with
+vring.num == 0.  For a split-ring device that is 16 KiB of ring
+addresses per device and migration, almost all of it zeros.
+
+Add compact variants of both subsections that send the number of
+queues in use followed by only those entries, and use them instead of
+the full ones when the new x-compact-vq-state property is on.  The
+property defaults to on and is turned off for 11.0 and older machine
+types, so migration to and from older QEMU keeps working.  Incoming
+streams that still carry the full subsections are loaded as before.
+
+COLO benefits most because it saves and loads device state on every
+checkpoint, but regular live migration sends less data too.
+---
+ hw/core/machine.c          |  1 +
+ hw/virtio/virtio.c         | 84 +++++++++++++++++++++++++++++++++++++-
+ include/hw/virtio/virtio.h |  7 ++++
+ 3 files changed, 90 insertions(+), 2 deletions(-)
+
+diff --git a/hw/core/machine.c b/hw/core/machine.c
+index 73b4d82b4a..f1f230fdea 100644
+--- a/hw/core/machine.c
++++ b/hw/core/machine.c
+@@ -51,6 +51,7 @@ GlobalProperty hw_compat_11_0[] = {
+     { TYPE_ARM_SMMUV3, "ssidsize", "0" },
+     { TYPE_ARM_SMMUV3, "oas", "44" },
+     { "migration", "switchover-ack-legacy", "on" },
++    { "virtio-device", "x-compact-vq-state", "off" },
+ };
+ const size_t hw_compat_11_0_len = G_N_ELEMENTS(hw_compat_11_0);
+ 
+diff --git a/hw/virtio/virtio.c b/hw/virtio/virtio.c
+index daa5607338..078b7679dc 100644
+--- a/hw/virtio/virtio.c
++++ b/hw/virtio/virtio.c
+@@ -2797,14 +2797,58 @@ static bool virtio_virtqueue_needed(void *opaque)
+ {
+     VirtIODevice *vdev = opaque;
+ 
+-    return virtio_host_has_feature(vdev, VIRTIO_F_VERSION_1);
++    return virtio_host_has_feature(vdev, VIRTIO_F_VERSION_1) &&
++           !vdev->compact_vq_state;
+ }
+ 
+ static bool virtio_packed_virtqueue_needed(void *opaque)
+ {
+     VirtIODevice *vdev = opaque;
+ 
+-    return virtio_host_has_feature(vdev, VIRTIO_F_RING_PACKED);
++    return virtio_host_has_feature(vdev, VIRTIO_F_RING_PACKED) &&
++           !vdev->compact_vq_state;
++}
++
++static bool virtio_virtqueue_compact_needed(void *opaque)
++{
++    VirtIODevice *vdev = opaque;
++
++    return virtio_host_has_feature(vdev, VIRTIO_F_VERSION_1) &&
++           vdev->compact_vq_state;
++}
++
++static bool virtio_packed_virtqueue_compact_needed(void *opaque)
++{
++    VirtIODevice *vdev = opaque;
++
++    return virtio_host_has_feature(vdev, VIRTIO_F_RING_PACKED) &&
++           vdev->compact_vq_state;
++}
++
++/*
++ * The compact subsections carry the same queues as the main virtio_save()
++ * loop: every queue before the first one with vring.num == 0.  The rest are
++ * unused and their state is never looked at by virtio_load().
++ */
++static int virtio_virtqueues_compact_pre_save(void *opaque)
++{
++    VirtIODevice *vdev = opaque;
++    uint32_t i;
++
++    for (i = 0; i < VIRTIO_QUEUE_MAX; i++) {
++        if (vdev->vq[i].vring.num == 0) {
++            break;
++        }
++    }
++    vdev->migration_num_vqs = i;
++    return 0;
++}
++
++static bool virtio_migration_num_vqs_valid(void *opaque, int version_id)
++{
++    VirtIODevice *vdev = opaque;
++
++    return vdev->migration_num_vqs <= VIRTIO_QUEUE_MAX;
+ }
+ 
+ static bool virtio_ringsize_needed(void *opaque)
+@@ -2892,6 +2936,38 @@ static const VMStateDescription vmstate_virtio_packed_virtqueues = {
+     }
+ };
+ 
++static const VMStateDescription vmstate_virtio_virtqueues_compact = {
++    .name = "virtio/virtqueues_compact",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .needed = &virtio_virtqueue_compact_needed,
++    .pre_save = virtio_virtqueues_compact_pre_save,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32(migration_num_vqs, VirtIODevice),
++        VMSTATE_VALIDATE("migration_num_vqs <= VIRTIO_QUEUE_MAX",
++                         virtio_migration_num_vqs_valid),
++        VMSTATE_STRUCT_VARRAY_POINTER_UINT32(vq, VirtIODevice,
++                      migration_num_vqs, vmstate_virtqueue, VirtQueue),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static const VMStateDescription vmstate_virtio_packed_virtqueues_compact = {
++    .name = "virtio/packed_virtqueues_compact",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .needed = &virtio_packed_virtqueue_compact_needed,
++    .pre_save = virtio_virtqueues_compact_pre_save,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32(migration_num_vqs, VirtIODevice),
++        VMSTATE_VALIDATE("migration_num_vqs <= VIRTIO_QUEUE_MAX",
++                         virtio_migration_num_vqs_valid),
++        VMSTATE_STRUCT_VARRAY_POINTER_UINT32(vq, VirtIODevice,
++                      migration_num_vqs, vmstate_packed_virtqueue, VirtQueue),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
+ static const VMStateDescription vmstate_ringsize = {
+     .name = "ringsize_state",
+     .version_id = 1,
+@@ -3061,6 +3137,8 @@ static const VMStateDescription vmstate_virtio = {
+         &vmstate_virtio_started,
+         &vmstate_virtio_packed_virtqueues,
+         &vmstate_virtio_disabled,
++        &vmstate_virtio_virtqueues_compact,
++        &vmstate_virtio_packed_virtqueues_compact,
+         NULL
+     }
+ };
+@@ -4343,6 +4421,8 @@ static const Property virtio_properties[] = {
+     DEFINE_PROP_BOOL("use-disabled-flag", VirtIODevice, use_disabled_flag, true),
+     DEFINE_PROP_BOOL("x-disable-legacy-check", VirtIODevice,
+                      disable_legacy_check, false),
++    DEFINE_PROP_BOOL("x-compact-vq-state", VirtIODevice,
++                     compact_vq_state, true),
+ };
+ 
+ static int virtio_device_start_ioeventfd_impl(VirtIODevice *vdev)
+diff --git a/include/hw/virtio/virtio.h b/include/hw/virtio/virtio.h
+index c99cb19d88..8ee986b7a0 100644
+--- a/include/hw/virtio/virtio.h
++++ b/include/hw/virtio/virtio.h
+@@ -190,6 +190,13 @@ struct VirtIODevice
+     bool started;
+     bool start_on_kick; /* when virtio 1.0 feature has not been negotiated */
+     bool disable_legacy_check;
++    /**
++     * @compact_vq_state: migrate per-virtqueue subsection state only for
++     * the queues in use instead of all VIRTIO_QUEUE_MAX entries.
++     * @migration_num_vqs: number of queues in that compact state.
++     */
++    bool compact_vq_state;
++    uint32_t migration_num_vqs;
+     bool vhost_started;
+     VMChangeStateEntry *vmstate;
+     char *bus_name;
+-- 
+2.53.0
+
