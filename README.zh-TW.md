@@ -50,9 +50,29 @@ Guest 裡服務的吞吐量（2 次平均）：
 
 最後那一次套用大約 0.12 ms。它也涵蓋了 vapic 修正省下的大部分時間，因為 vapic 的成本正是同一種記憶體映射重建。全部開啟時，checkpoint 間隔 5 ms 下 Redis（memtier）從每秒 4,774 次操作變成 7,425 次。關掉 vmdesc 讓 primary 存裝置狀態的時間從 0.97 ms 降到 0.61 ms。
 
-secondary 現在最大的一步是磁碟 replication 的 checkpoint（約 2.2 ms）。
-
 跑了三次 10 分鐘的負載測試（Apache、Redis、fio 加資料驗證），每次最後都做 failover，三次都通過：只開 vapic 修正、關掉 Nagle + vapic 修正、全部一起開。
+
+用了單一交易之後，交易結束前裝置載入看到的是 reset 之前的記憶體映射。為了確認 guest 真的搬動映射時還是正確，`scripts/risk_test.py` 會在 COLO 下讓 guest 重開機 3 次（韌體會重新設定所有 PCI BAR 和 ROM），接著在 checkpoint 間隔 20 ms 下讓 guest 把 VGA 卡的記憶體解碼關掉再打開 6,000 次，最後做 failover。每一步之後都檢查 COLO 還在跑、Apache 和 Redis 有回應、fio 能寫入並驗證資料。有開單一交易和沒開的對照版本，全部檢查都通過（`results/risk/`）。
+
+### 第三輪：沒寫入就不清空 replication 磁碟
+
+第二輪之後，secondary 最大的一步是磁碟 replication 的 checkpoint，大約 2.2 ms。COLO 的 secondary 會把 guest 的磁碟寫入先放在兩個小的 qcow2 疊加檔裡，叫 active disk 和 hidden disk。每次 checkpoint QEMU 都會把兩個清空，每個大約 1 ms，就算 guest 從上次 checkpoint 到現在什麼都沒寫也一樣。checkpoint 間隔很短的時候，大部分 checkpoint 都是這種情況。
+
+Patch 0007 在每個疊加檔清空後記下它的寫入計數（`write_gen`）。下次 checkpoint 時如果計數沒變，代表沒有寫入、檔案還是空的，就跳過這一步。
+
+環境相同，兩個版本都開著第二輪的全部修改，2 次平均：
+
+| checkpoint 間隔 | workload | 第二輪全開 | + 沒寫入就不清空 |
+|---|---|---:|---:|
+| 5 ms | 閒置，停機時間 | 6.1 ms | 3.9 ms |
+| 5 ms | Apache，每秒請求數 | 235 | 303 |
+| 5 ms | Redis（memtier），每秒操作數 | 7,823 | 9,078 |
+| 100 ms | Apache，每秒請求數 | 1,554 | 1,666 |
+| 100 ms | Redis（memtier），每秒操作數 | 20,220 | 21,901 |
+
+replication 這一步從 2.2 ms 降到 0.1 ms 以下。跑 Apache 或 Redis 時寫入比較頻繁，疊加檔比較常需要清空，所以 100 ms 間隔下的改善比較小。
+
+因為 0007 跳過的是磁碟的步驟，我在全部開啟的情況下跑了 7 次 10 分鐘負載測試加 failover。每次 failover 後的磁碟檢查都通過：failover 前寫進去的 Redis key 和檔案都完整，fio 也能寫入並驗證新資料。其中 3 次還是被判定失敗，原因是 memtier 跑到一半跟 Redis 的連線斷掉。後來查到是 guest 裡 Ubuntu 的自動更新重啟了 Redis（見「限制」），不是 patch 造成的。harness 改成開機後關掉自動更新之後，接下來 2 次都通過，連線也沒有斷（`results/phase3/soak-all-skipempty-7.log` 和 `-8.log`）。
 
 ## Repo 內容
 
@@ -65,6 +85,8 @@ secondary 現在最大的一步是磁碟 replication 的 checkpoint（約 2.2 ms
 | `scripts/harness/` | `colo.py`（啟動、關閉 COLO 和 failover）、`measure.py`（workload） |
 | `results/` | 第一輪：彙整表、每次 checkpoint 的 CSV、負載測試的 log |
 | `results/phase2/` | 第二輪（單一交易、關掉 vmdesc） |
+| `results/risk/` | 單一交易的重開機和 VGA 切換測試 |
+| `results/phase3/` | 第三輪（沒寫入就不清空 replication 磁碟）和它的負載測試 log |
 
 各個 patch：
 
@@ -76,8 +98,9 @@ secondary 現在最大的一步是磁碟 replication 的 checkpoint（約 2.2 ms
 | 0004 | vapic：ROM 位置沒變就保留映射（用 `QEMU_VAPIC_KEEP_ROM=1` 打開） |
 | 0005 | COLO 連線關掉 Nagle（用 `QEMU_COLO_NODELAY=1` 打開） |
 | 0006 | secondary 的 reset + 載入包成單一記憶體交易（用 `QEMU_COLO_BATCH_MR=1` 打開），並記錄每次 checkpoint 重建記憶體映射的次數 |
+| 0007 | 從上次 checkpoint 到現在沒有寫入時，不清空 secondary 的 replication 疊加檔（用 `QEMU_REPLICATION_SKIP_EMPTY=1` 打開） |
 
-0004 到 0006 用環境變數開關，這樣同一個 binary 就能比較有開和沒開的差別。
+0004 到 0007 用環境變數開關，這樣同一個 binary 就能比較有開和沒開的差別。
 
 ## 怎麼跑
 
@@ -101,14 +124,16 @@ secondary 現在最大的一步是磁碟 replication 的 checkpoint（約 2.2 ms
        --epochs 5,100 --workloads idle,ab,memtier8 --reps 3 --duration 30 --out-dir results
    python3 scripts/analyze.py results
    ```
-   `scripts/run_phase1.sh`、`run_phase1b.sh`、`run_throughput.sh`、`run_phase2.sh` 會跑完整的組合。它們也會等待並取得 host 鎖（`/root/colo/HOST_BUSY`），因為一台機器同時只能跑一組 COLO：這組 VM 用的是固定的 port、tap 裝置和 guest IP。
+   `scripts/run_phase1.sh`、`run_phase1b.sh`、`run_throughput.sh`、`run_phase2.sh`、`run_risk.sh`、`run_phase3.sh` 會跑完整的組合。它們也會等待並取得 host 鎖（`/root/colo/HOST_BUSY`），因為一台機器同時只能跑一組 COLO：這組 VM 用的是固定的 port、tap 裝置和 guest IP。
 
 原始 trace log（`results/raw/`，約 85 MB）沒有放進 repo，重跑腳本就會重新產生。
 
 ## 限制
 
 - 全部在一台電腦的 WSL2 巢狀 KVM 裡跑，絕對時間會比真正的伺服器高，請在同一張表裡比較。primary 和 secondary 之間走 loopback，換成真實網路會多出傳輸時間。
-- Patch 0004 到 0006 是這個研究用的實驗，不是經過 QEMU 審查的修改。開啟 0006 時，交易結束前裝置載入看到的是 reset 之前的記憶體映射。只要 guest 在兩次 checkpoint 之間沒有搬動映射，這跟最後的映射一樣；負載測試沒遇到例外，但這種情況還沒有刻意測過。
+- Patch 0004 到 0007 是這個研究用的實驗，不是經過 QEMU 審查的修改。0006 的重開機和 VGA 切換測試涵蓋了我想得到的情況，不是每一種裝置都測過。
+- 0007 的前提是：所有寫進疊加檔的資料都會經過那個疊加檔的 block 節點，並讓它的寫入計數增加。如果有寫入繞過這個節點，或以後 QEMU 改了這個計數的行為，這個前提就不成立。
+- guest 映像檔開著 Ubuntu 的自動更新，它可能在量測途中重啟 Redis，讓 memtier 的連線斷掉。harness 現在會在每次開機後把它停掉（`scripts/harness/colo.py` 的 `quiet_guest()`），但之前有些量測可能有被它影響。
 
 ## 授權
 

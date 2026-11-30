@@ -324,6 +324,25 @@ def up(delay=None, extra=None, queues=1, machine=MACHINE, nic_props=None, blk_pr
     if wait_guest:
         wait_ssh()
         log("guest reachable over ssh")
+        quiet_guest()
+
+
+def quiet_guest():
+    """Stop the guest's automatic updates for this run.
+
+    The guest boots from an image with an old clock, so apt-daily-upgrade
+    thinks it missed its slot and runs a few minutes after boot.  Upgrading
+    packages re-executes systemd and restarts services such as redis-server,
+    which drops client connections in the middle of a measurement.  Masking
+    survives guest reboots; it only changes this run's overlay, not the
+    golden image.
+    """
+    ssh("systemctl mask --now apt-daily.timer apt-daily-upgrade.timer apt-daily.service "
+        "apt-daily-upgrade.service unattended-upgrades.service; "
+        "pkill -f unattended-upgrade; true", timeout=60, check=False)
+    state = ssh("systemctl is-enabled apt-daily.timer apt-daily-upgrade.timer",
+                check=False).split()
+    log(f"guest auto-updates: {' '.join(state) or 'unknown'}")
 
 
 def status():
@@ -445,6 +464,12 @@ def soak(minutes, delay=100, extra="serial,rng,balloon,scsi"):
                             "--key-maximum=100000", "--hide-histogram"],
                            capture_output=True, text=True, timeout=200)
         mt = r.returncode == 0
+        if not mt:
+            lines = (r.stderr + "\n" + r.stdout).splitlines()
+            errs = [l.strip() for l in lines
+                    if any(w in l.lower() for w in ("error", "fail", "refused", "reset",
+                                                    "timeout", "timed out", "closed", "abort"))]
+            log(f"memtier exit {r.returncode}: {' | '.join(errs[:6]) or ' | '.join(lines[-3:])}")
         r = subprocess.run(["ab", "-r", "-q", "-c", "100", "-t", "20", "-n", "100000000",
                             f"http://{GUEST_IP}/"], capture_output=True, text=True, timeout=200)
         abok = "Requests per second" in r.stdout

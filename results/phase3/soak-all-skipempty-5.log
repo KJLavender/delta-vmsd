@@ -1,0 +1,21 @@
+[04:00:52] both VMs stopped
+[04:00:52] secondary ready
+[04:00:53] COLO running (primary migrate status=colo, secondary={'last-mode': 'none', 'mode': 'secondary', 'reason': 'none'})
+[04:01:07] guest reachable over ssh
+[04:02:26] cycle 1: ok ckpt/5s=50 memtier=True ab=True fio=1 primary=colo secondary=secondary remaining=521s
+[04:03:46] cycle 2: ok ckpt/5s=50 memtier=True ab=True fio=1 primary=colo secondary=secondary remaining=441s
+[04:05:08] cycle 3: ok ckpt/5s=50 memtier=True ab=True fio=1 primary=colo secondary=secondary remaining=359s
+[04:06:29] cycle 4: ok ckpt/5s=48 memtier=True ab=True fio=1 primary=colo secondary=secondary remaining=278s
+[04:07:51] cycle 5: ok ckpt/5s=50 memtier=True ab=True fio=1 primary=colo secondary=secondary remaining=196s
+[04:09:13] cycle 6: ok ckpt/5s=50 memtier=True ab=True fio=1 primary=colo secondary=secondary remaining=114s
+[04:09:33] memtier exit 1: Connection dropped and --reconnect-on-error is not set, ending this thread. | Connection dropped and --reconnect-on-error is not set, ending this thread. | Connection dropped and --reconnect-on-error is not set, ending this thread. | Connection dropped and --reconnect-on-error is not set, ending this thread. | [RUN #1 48%,  14 secs]  0 threads  8 conns 4 conn errors:      198872 ops,   12770 (avg:   13888) ops/sec, 532.81KB/sec (avg: 574.08KB/sec),  2.51 (avg:  2.27) msec latency | error: [RUN #1] 4 of 4 thread(s) ended before the requested test time was reached (see errors above); the results of this run are not valid.
+[04:10:18] cycle 7: PROBLEM ckpt/5s=49 memtier=False ab=True fio=1 primary=colo secondary=secondary remaining=49s
+[04:11:42] cycle 8: ok ckpt/5s=49 memtier=True ab=True fio=1 primary=colo secondary=secondary remaining=-33s
+[04:11:42] FAIL COLO stayed up for 10 min under load cycles=8
+[04:11:47] secondary took over: status=running colo={'last-mode': 'secondary', 'mode': 'none', 'reason': 'request'}
+[04:11:48] PASS redis after failover 
+[04:11:49] PASS file written before failover intact 
+[04:11:57] PASS fio write+verify after failover 
+[04:11:57] PASS apache after failover 200
+[04:11:58] both VMs stopped
+[04:11:58] SOAK FAILED

@@ -8,7 +8,7 @@ PLAN-*.md
 plans/
 
 # raw per-checkpoint trace logs (~85 MB); rerun the scripts to regenerate
-results/raw/
+results/**/raw/
 
 # run logs of the pipeline scripts
 results-*.log

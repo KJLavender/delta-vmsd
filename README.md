@@ -50,9 +50,29 @@ Same setup, idle guest, 5 ms between checkpoints. This round's control is a bit 
 
 The one transaction takes about 0.12 ms to apply and covers most of what the vapic fix saved, because the vapic cost was this same memory map rebuild. With everything on, Redis (memtier) at 5 ms between checkpoints goes from 4,774 to 7,425 ops/s. Turning off vmdesc cuts the primary's device save from 0.97 ms to 0.61 ms.
 
-The largest step left on the secondary is the disk replication checkpoint (about 2.2 ms).
-
 Three 10-minute runs under load (Apache, Redis, fio with data verification), each followed by a failover, passed: vapic fix alone, no Nagle + vapic fix, and everything together.
+
+With one transaction, device loads see the memory map from before the reset until the transaction ends. To check that this stays correct when the guest really does move its mappings, `scripts/risk_test.py` reboots the guest 3 times under COLO (the firmware sets up all PCI BARs and ROMs again), then has the guest switch the VGA card's memory decoding off and on 6,000 times while checkpoints run every 20 ms, and finally fails over. After each step it checks that COLO is still running, that Apache and Redis answer, and that fio can write and verify data. Both the batched build and the control build passed every check (`results/risk/`).
+
+### Third round: skip emptying the replication disks when nothing was written
+
+After the second round, the largest step left on the secondary was the disk replication checkpoint, about 2.2 ms. In COLO the secondary keeps the guest's disk writes in two small qcow2 overlay files, the active disk and the hidden disk. On every checkpoint QEMU empties both, which costs about 1 ms each, even when the guest wrote nothing since the last checkpoint. At short checkpoint intervals that is most checkpoints.
+
+Patch 0007 remembers each overlay's write counter (`write_gen`) right after emptying it. If the counter has not moved at the next checkpoint, nothing was written and the overlay is still empty, so the step is skipped.
+
+Same setup, everything from the second round on in both builds, mean of 2 runs:
+
+| Checkpoint interval | Workload | Second round, all on | + skip empty overlays |
+|---|---|---:|---:|
+| 5 ms | Idle, downtime | 6.1 ms | 3.9 ms |
+| 5 ms | Apache, requests/s | 235 | 303 |
+| 5 ms | Redis (memtier), ops/s | 7,823 | 9,078 |
+| 100 ms | Apache, requests/s | 1,554 | 1,666 |
+| 100 ms | Redis (memtier), ops/s | 20,220 | 21,901 |
+
+The replication step drops from 2.2 ms to under 0.1 ms. With Apache or Redis running, writes are more frequent, so the overlays are emptied more often and the gain at 100 ms is smaller.
+
+Because 0007 skips a disk step, I ran the 10-minute soak with failover 7 times with everything on. After every failover the disk checks passed: a Redis key and a file written before the failover were intact, and fio could write and verify new data. Three of the runs were still marked failed because memtier lost its Redis connections in the middle. That turned out to be Ubuntu's automatic updates inside the guest restarting Redis (see Limits), not the patch. After the harness started turning the updates off, the next 2 runs passed with no dropped connections (`results/phase3/soak-all-skipempty-7.log` and `-8.log`).
 
 ## What is in the repo
 
@@ -65,6 +85,8 @@ Three 10-minute runs under load (Apache, Redis, fio with data verification), eac
 | `scripts/harness/` | `colo.py` (starts, stops and fails over the COLO pair) and `measure.py` (workloads) |
 | `results/` | First round: summary tables, per-checkpoint CSV, soak test logs |
 | `results/phase2/` | Second round (one transaction, vmdesc off) |
+| `results/risk/` | Reboot and VGA toggle test for one transaction |
+| `results/phase3/` | Third round (skip emptying the replication disks), and its soak test logs |
 
 The patches:
 
@@ -76,8 +98,9 @@ The patches:
 | 0004 | vapic: keep the ROM mapping when it does not move (turn on with `QEMU_VAPIC_KEEP_ROM=1`) |
 | 0005 | Turn off Nagle on the COLO connection (turn on with `QEMU_COLO_NODELAY=1`) |
 | 0006 | Run the secondary's reset + load in one memory transaction (turn on with `QEMU_COLO_BATCH_MR=1`), and count memory map rebuilds per checkpoint |
+| 0007 | Skip emptying the secondary's replication overlays when nothing was written since the last checkpoint (turn on with `QEMU_REPLICATION_SKIP_EMPTY=1`) |
 
-0004 to 0006 are switched by environment variables so one binary can be compared with and without them.
+0004 to 0007 are switched by environment variables so one binary can be compared with and without them.
 
 ## How to run it
 
@@ -101,14 +124,16 @@ You need Linux (or WSL2) with KVM, root, and the tools `ab` (apache2-utils) and 
        --epochs 5,100 --workloads idle,ab,memtier8 --reps 3 --duration 30 --out-dir results
    python3 scripts/analyze.py results
    ```
-   `scripts/run_phase1.sh`, `run_phase1b.sh`, `run_throughput.sh` and `run_phase2.sh` run the full sets. They also wait for and take a host lock (`/root/colo/HOST_BUSY`), because only one COLO pair can run on a host at a time: the pair uses fixed ports, tap devices and the guest IP.
+   `scripts/run_phase1.sh`, `run_phase1b.sh`, `run_throughput.sh`, `run_phase2.sh`, `run_risk.sh` and `run_phase3.sh` run the full sets. They also wait for and take a host lock (`/root/colo/HOST_BUSY`), because only one COLO pair can run on a host at a time: the pair uses fixed ports, tap devices and the guest IP.
 
 The raw trace logs (`results/raw/`, about 85 MB) are not in the repo. The scripts write them again.
 
 ## Limits
 
 - Everything ran on one PC inside WSL2 with nested KVM. Absolute times are higher than on a real server, so compare numbers within a table. The primary and secondary talk over loopback, so a real network would add transfer time.
-- Patches 0004 to 0006 are experiments for this study, not reviewed QEMU changes. With 0006 on, device loads see the memory map from before the reset until the transaction ends. That matches the final map unless the guest moved a mapping since the last checkpoint; the soak tests did not hit that case, but it has not been tested on purpose.
+- Patches 0004 to 0007 are experiments for this study, not reviewed QEMU changes. The reboot and VGA toggle test for 0006 covers the cases I could think of, not every device.
+- 0007 relies on every write to an overlay going through that overlay's block node, which bumps its write counter. Writes made below the node, or a future change to how the counter works, would break that.
+- The guest image has Ubuntu's automatic updates turned on. They can restart Redis in the middle of a run, which drops memtier's connections. The harness now stops them after each boot (`quiet_guest()` in `scripts/harness/colo.py`), but they may have run during some earlier measurements.
 
 ## License
 

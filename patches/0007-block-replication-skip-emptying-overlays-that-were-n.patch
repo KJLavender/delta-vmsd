@@ -1,0 +1,157 @@
+From a3a0a2566ed9f67022fbebbbd23baafe0e467cce Mon Sep 17 00:00:00 2001
+From: KJLavender <eric040986@gmail.com>
+Date: Tue, 1 Dec 2026 04:11:59 +0800
+Subject: [PATCH] block/replication: skip emptying overlays that were not
+ written (experiment)
+
+Each COLO checkpoint calls bdrv_make_empty() on the secondary's active
+and hidden qcow2 overlays.  That costs about 1 ms per overlay even when
+the guest wrote nothing during the epoch, which is the common case for
+short epochs.
+
+Remember each overlay's write_gen right after it was emptied.  If it
+has not moved by the next checkpoint, nothing was written and the
+overlay is still empty, so the call can be skipped.  bdrv_make_empty()
+writes below the qcow2 node, so it does not bump that node's write_gen
+itself.  replication_start() and the non-failover stop path always
+empty the overlays.
+
+Only enabled with QEMU_REPLICATION_SKIP_EMPTY=1.  Adds the trace event
+replication_secondary_checkpoint.
+---
+ block/replication.c | 56 ++++++++++++++++++++++++++++++++++++++++-----
+ block/trace-events  |  3 +++
+ 2 files changed, 53 insertions(+), 6 deletions(-)
+
+diff --git a/block/replication.c b/block/replication.c
+index 3a431e908c..a343fa7778 100644
+--- a/block/replication.c
++++ b/block/replication.c
+@@ -22,6 +22,7 @@
+ #include "system/block-backend.h"
+ #include "qapi/error.h"
+ #include "qobject/qdict.h"
++#include "trace.h"
+ #include "block/replication.h"
+ 
+ typedef enum {
+@@ -45,6 +46,14 @@ typedef struct BDRVReplicationState {
+     bool orig_hidden_read_only;
+     bool orig_secondary_read_only;
+     int error;
++    /*
++     * write_gen of the active and hidden disk right after the last periodic
++     * checkpoint emptied them.  While it has not moved, nothing was written
++     * and the disk is still empty.
++     */
++    bool empty_gens_valid;
++    unsigned int active_empty_gen;
++    unsigned int hidden_empty_gen;
+ } BDRVReplicationState;
+ 
+ static void replication_start(ReplicationState *rs, ReplicationMode mode,
+@@ -306,14 +315,33 @@ out:
+     return ret;
+ }
+ 
++/*
++ * COLO checkpoints every few ms, and bdrv_make_empty() on the two qcow2
++ * overlays costs ~1 ms each even when nothing was written since the last
++ * checkpoint.  Experimental: QEMU_REPLICATION_SKIP_EMPTY=1 skips it then.
++ */
++static bool replication_skip_empty(void)
++{
++    static int skip = -1;
++
++    if (skip < 0) {
++        skip = getenv("QEMU_REPLICATION_SKIP_EMPTY") != NULL;
++    }
++    return skip;
++}
++
+ static void GRAPH_UNLOCKED
+ secondary_do_checkpoint(BlockDriverState *bs, Error **errp)
+ {
+     BDRVReplicationState *s = bs->opaque;
+     BdrvChild *active_disk;
+     Error *local_err = NULL;
++    bool skip_active, skip_hidden;
++    bool gens_valid = s->empty_gens_valid;
+     int ret;
+ 
++    s->empty_gens_valid = false;
++
+     GRAPH_RDLOCK_GUARD_MAINLOOP();
+ 
+     if (!s->backup_job) {
+@@ -334,9 +362,13 @@ secondary_do_checkpoint(BlockDriverState *bs, Error **errp)
+         return;
+     }
+ 
+-    ret = bdrv_make_empty(active_disk, errp);
+-    if (ret < 0) {
+-        return;
++    skip_active = replication_skip_empty() && gens_valid &&
++                  qatomic_read(&active_disk->bs->write_gen) == s->active_empty_gen;
++    if (!skip_active) {
++        ret = bdrv_make_empty(active_disk, errp);
++        if (ret < 0) {
++            return;
++        }
+     }
+ 
+     if (!s->hidden_disk->bs->drv) {
+@@ -345,10 +377,20 @@ secondary_do_checkpoint(BlockDriverState *bs, Error **errp)
+         return;
+     }
+ 
+-    ret = bdrv_make_empty(s->hidden_disk, errp);
+-    if (ret < 0) {
+-        return;
++    skip_hidden = replication_skip_empty() && gens_valid &&
++                  qatomic_read(&s->hidden_disk->bs->write_gen) == s->hidden_empty_gen;
++    if (!skip_hidden) {
++        ret = bdrv_make_empty(s->hidden_disk, errp);
++        if (ret < 0) {
++            return;
++        }
+     }
++    trace_replication_secondary_checkpoint(skip_active, skip_hidden);
++
++    /* bdrv_make_empty() writes below these nodes, so their write_gen stays */
++    s->active_empty_gen = qatomic_read(&active_disk->bs->write_gen);
++    s->hidden_empty_gen = qatomic_read(&s->hidden_disk->bs->write_gen);
++    s->empty_gens_valid = true;
+ }
+ 
+ /* This function is supposed to be called twice:
+@@ -602,6 +644,7 @@ static void replication_start(ReplicationState *rs, ReplicationMode mode,
+     s->stage = BLOCK_REPLICATION_RUNNING;
+ 
+     if (s->mode == REPLICATION_MODE_SECONDARY) {
++        s->empty_gens_valid = false;
+         secondary_do_checkpoint(bs, errp);
+     }
+ 
+@@ -702,6 +745,7 @@ static void replication_stop(ReplicationState *rs, bool failover, Error **errp)
+         }
+ 
+         if (!failover) {
++            s->empty_gens_valid = false;
+             secondary_do_checkpoint(bs, errp);
+             s->stage = BLOCK_REPLICATION_DONE;
+             return;
+diff --git a/block/trace-events b/block/trace-events
+index 950c82d4b8..0b2a386f3f 100644
+--- a/block/trace-events
++++ b/block/trace-events
+@@ -210,3 +210,6 @@ zbd_zone_append_complete(void *bs, int64_t sector) "bs %p returns append sector
+ 
+ # ssh.c
+ sftp_error(const char *op, const char *ssh_err, int ssh_err_code, int sftp_err_code) "%s failed: %s (libssh error code: %d, sftp error code: %d)"
++
++# replication.c
++replication_secondary_checkpoint(bool skip_active, bool skip_hidden) "skip_active=%d skip_hidden=%d"
+-- 
+2.53.0
+
