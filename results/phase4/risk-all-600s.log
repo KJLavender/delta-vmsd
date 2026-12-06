@@ -1,0 +1,34 @@
+[06:25:11] risk test all: NODELAY=1 BATCH_MR=1 build=/root/colo/qemu-delta/build
+[06:25:11] both VMs stopped
+[06:25:12] secondary ready
+[06:25:14] COLO running (primary migrate status=colo, secondary={'last-mode': 'none', 'mode': 'secondary', 'reason': 'none'})
+[06:25:27] guest reachable over ssh
+[06:25:29] guest auto-updates: masked masked
+[06:25:31] PASS start: services units=['active', 'active'] redis=True http=200
+[06:25:53] PASS start: fio write+verify 1
+[06:26:11] reboot 1: guest back after 14 s
+[06:26:11] PASS reboot 1: COLO still running ('colo', 'secondary')
+[06:26:11] PASS reboot1: services units=['active', 'active'] redis=True http=200
+[06:26:34] PASS reboot 1: fio write+verify 1
+[06:26:51] reboot 2: guest back after 15 s
+[06:26:51] PASS reboot 2: COLO still running ('colo', 'secondary')
+[06:26:53] PASS reboot2: services units=['active', 'active'] redis=True http=200
+[06:27:15] PASS reboot 2: fio write+verify 1
+[06:27:31] reboot 3: guest back after 13 s
+[06:27:31] PASS reboot 3: COLO still running ('colo', 'secondary')
+[06:27:32] PASS reboot3: services units=['active', 'active'] redis=True http=200
+[06:27:54] PASS reboot 3: fio write+verify 1
+[06:27:54] x-checkpoint-delay = 20 ms
+[06:29:32] PASS toggle: fio write+verify 1
+[06:38:01] toggle: stopped at 5200 of 6000 rounds after 602 s
+[06:38:03] FAIL toggle: loop finished, VGA memory decode back on COMMAND=0101
+[06:38:03] PASS toggle: COLO still running ('colo', 'secondary')
+[06:38:09] PASS toggle: services units=['active', 'active'] redis=True http=200
+[06:38:09] x-checkpoint-delay = 100 ms
+[06:38:13] secondary took over: status=running colo={'last-mode': 'secondary', 'mode': 'none', 'reason': 'request'}
+[06:38:15] PASS failover: redis key from before the reboots 
+[06:38:15] PASS failover: file written before failover intact 
+[06:38:15] PASS failover: services units=['active', 'active'] redis=True http=200
+[06:38:36] PASS failover: fio write+verify 1
+[06:38:36] both VMs stopped
+[06:38:36] RISK all FAILED

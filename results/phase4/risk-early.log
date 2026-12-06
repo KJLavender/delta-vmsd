@@ -1,0 +1,33 @@
+[03:09:50] risk test early: NODELAY=1 BATCH_MR=1 build=/root/colo/qemu-delta/build
+[03:09:50] both VMs stopped
+[03:09:50] secondary ready
+[03:09:51] COLO running (primary migrate status=colo, secondary={'last-mode': 'none', 'mode': 'secondary', 'reason': 'none'})
+[03:10:04] guest reachable over ssh
+[03:10:05] guest auto-updates: masked masked
+[03:10:06] FAIL start: services units=['active', 'activating'] redis=True http=000
+[03:10:28] PASS start: fio write+verify 1
+[03:10:43] reboot 1: guest back after 12 s
+[03:10:43] PASS reboot 1: COLO still running ('colo', 'secondary')
+[03:10:43] PASS reboot1: services units=['active', 'active'] redis=True http=200
+[03:11:05] PASS reboot 1: fio write+verify 1
+[03:11:18] reboot 2: guest back after 9 s
+[03:11:18] PASS reboot 2: COLO still running ('colo', 'secondary')
+[03:11:19] PASS reboot2: services units=['active', 'active'] redis=True http=200
+[03:11:40] PASS reboot 2: fio write+verify 1
+[03:11:55] reboot 3: guest back after 9 s
+[03:11:55] PASS reboot 3: COLO still running ('colo', 'secondary')
+[03:11:56] PASS reboot3: services units=['active', 'active'] redis=True http=200
+[03:12:17] PASS reboot 3: fio write+verify 1
+[03:12:17] x-checkpoint-delay = 20 ms
+[03:13:33] PASS toggle: fio write+verify 1
+[03:15:37] FAIL toggle: loop finished, VGA memory decode back on COMMAND=0101
+[03:15:37] PASS toggle: COLO still running ('colo', 'secondary')
+[03:15:41] PASS toggle: services units=['active', 'active'] redis=True http=200
+[03:15:41] x-checkpoint-delay = 100 ms
+[03:15:46] secondary took over: status=running colo={'last-mode': 'secondary', 'mode': 'none', 'reason': 'request'}
+[03:15:48] PASS failover: redis key from before the reboots 
+[03:15:48] PASS failover: file written before failover intact 
+[03:15:48] PASS failover: services units=['active', 'active'] redis=True http=200
+[03:16:09] PASS failover: fio write+verify 1
+[03:16:09] both VMs stopped
+[03:16:09] RISK early FAILED

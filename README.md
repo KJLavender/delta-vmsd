@@ -74,6 +74,29 @@ The replication step drops from 2.2 ms to under 0.1 ms. With Apache or Redis run
 
 Because 0007 skips a disk step, I ran the 10-minute soak with failover 7 times with everything on. After every failover the disk checks passed: a Redis key and a file written before the failover were intact, and fio could write and verify new data. Three of the runs were still marked failed because memtier lost its Redis connections in the middle. That turned out to be Ubuntu's automatic updates inside the guest restarting Redis (see Limits), not the patch. After the harness started turning the updates off, the next 2 runs passed with no dropped connections (`results/phase3/soak-all-skipempty-7.log` and `-8.log`).
 
+### Fourth round: let the primary run while the secondary loads
+
+After the third round, most of the primary's pause was spent waiting for the secondary's "loaded" message, about 2.5 ms. In that time the secondary resets its devices, loads the new state, does its disk checkpoint and starts again. The primary does not need to wait for all of that. Once the secondary has the whole state ("received"), the primary can run again. Clients still cannot see anything early: colo-compare holds the primary's new network packets until the secondary sends the same packets, and the secondary only starts sending once it is running. Patch 0008 lets the primary continue right after "received" and reads "loaded" at the start of the next checkpoint instead.
+
+The disk needed care. Once the primary runs, its disk writes reach the secondary over NBD (the network block device protocol COLO uses to mirror disk writes). The secondary must not apply them before it has emptied its overlay files, or it loses the copy of the old data that a failover would need. My first version had the secondary hold QEMU's main lock and assumed that would keep NBD out. It did not: emptying the overlays waits for I/O by running the same event loop that serves NBD. The short test run caught it right away, because qcow2 reported the overlay being written while it was being emptied. The fixed version drains the block layer from before "received" until the disk checkpoint is done. While drained, the NBD server stops taking new requests.
+
+Same setup, everything from the earlier rounds on in both builds, same run, mean of 2 runs:
+
+| Checkpoint interval | Workload | Third round, all on | + primary does not wait for "loaded" |
+|---|---|---:|---:|
+| 5 ms | Idle, downtime | 4.6 ms | 1.8 ms |
+| 5 ms | Apache, requests/s | 199 | 347 |
+| 5 ms | Redis (memtier), ops/s | 6,295 | 11,081 |
+| 100 ms | Idle, downtime | 5.7 ms | 2.3 ms |
+| 100 ms | Apache, requests/s | 1,080 | 1,496 |
+| 100 ms | Redis (memtier), ops/s | 16,762 | 21,108 |
+
+The host was slower on this day than in the third round (compare 6,295 here with 9,078 there for the same build), so compare within this table.
+
+Two 10-minute soaks with failover passed, including all disk checks and with no dropped memtier connections. The reboot and VGA toggle test also passed. Its first run failed one check because the guest's toggle loop had not finished within 2 minutes. With a progress counter added, the loop finished in 467 s with this patch and in 658 s without it, and both runs passed every check. The guest was making progress in both, just slower than in the second round, so the first failure came from the time limit, not from the patch.
+
+To test failover inside the new window, `scripts/failover_test.py` runs a writer in the guest at 5 ms checkpoints, kills the primary after a random 5 to 15 seconds, lets the secondary take over, and then checks every block the writer used. Each block holds a sequence number, the time in nanoseconds and random bytes, so a write from the dead primary's newer epoch cannot be mistaken for one the secondary made itself. Before and after each write the writer adds a line to a log in guest RAM, which rolls back together with the checkpoint. Every block on disk must match that log. A deliberately corrupted block is caught by the check. All rounds passed: 10 with 0008, 4 without it, and 10 with 0008 and a slow secondary (only no-Nagle and 0008 on), where the secondary spends most of each cycle loading, so most kills happen while it is loading.
+
 ## What is in the repo
 
 | Path | Contents |
@@ -87,6 +110,7 @@ Because 0007 skips a disk step, I ran the 10-minute soak with failover 7 times w
 | `results/phase2/` | Second round (one transaction, vmdesc off) |
 | `results/risk/` | Reboot and VGA toggle test for one transaction |
 | `results/phase3/` | Third round (skip emptying the replication disks), and its soak test logs |
+| `results/phase4/` | Fourth round (primary does not wait for "loaded"), soak and risk test logs |
 
 The patches:
 
@@ -99,8 +123,9 @@ The patches:
 | 0005 | Turn off Nagle on the COLO connection (turn on with `QEMU_COLO_NODELAY=1`) |
 | 0006 | Run the secondary's reset + load in one memory transaction (turn on with `QEMU_COLO_BATCH_MR=1`), and count memory map rebuilds per checkpoint |
 | 0007 | Skip emptying the secondary's replication overlays when nothing was written since the last checkpoint (turn on with `QEMU_REPLICATION_SKIP_EMPTY=1`) |
+| 0008 | Let the primary resume once the secondary has received the state, without waiting for it to load; the secondary drains its disks until its disk checkpoint is done (turn on with `QEMU_COLO_EARLY_RESUME=1` on both sides) |
 
-0004 to 0007 are switched by environment variables so one binary can be compared with and without them.
+0004 to 0008 are switched by environment variables so one binary can be compared with and without them.
 
 ## How to run it
 
@@ -124,14 +149,15 @@ You need Linux (or WSL2) with KVM, root, and the tools `ab` (apache2-utils) and 
        --epochs 5,100 --workloads idle,ab,memtier8 --reps 3 --duration 30 --out-dir results
    python3 scripts/analyze.py results
    ```
-   `scripts/run_phase1.sh`, `run_phase1b.sh`, `run_throughput.sh`, `run_phase2.sh`, `run_risk.sh` and `run_phase3.sh` run the full sets. They also wait for and take a host lock (`/root/colo/HOST_BUSY`), because only one COLO pair can run on a host at a time: the pair uses fixed ports, tap devices and the guest IP.
+   `scripts/run_phase1.sh`, `run_phase1b.sh`, `run_throughput.sh`, `run_phase2.sh`, `run_risk.sh`, `run_phase3.sh` and `run_phase4.sh` run the full sets. They also wait for and take a host lock (`/root/colo/HOST_BUSY`), because only one COLO pair can run on a host at a time: the pair uses fixed ports, tap devices and the guest IP.
 
 The raw trace logs (`results/raw/`, about 85 MB) are not in the repo. The scripts write them again.
 
 ## Limits
 
 - Everything ran on one PC inside WSL2 with nested KVM. Absolute times are higher than on a real server, so compare numbers within a table. The primary and secondary talk over loopback, so a real network would add transfer time.
-- Patches 0004 to 0007 are experiments for this study, not reviewed QEMU changes. The reboot and VGA toggle test for 0006 covers the cases I could think of, not every device.
+- Patches 0004 to 0008 are experiments for this study, not reviewed QEMU changes.
+- 0008 changes when the primary runs relative to the secondary. `scripts/failover_test.py` kills the primary at random moments and then checks the disk, but it cannot choose the exact moment. With everything on, the window where the primary already runs and the secondary is still loading is about 2 ms of a roughly 7 ms checkpoint cycle. That is why it also ran with a slow secondary, where the window covers most of the cycle. 24 random failovers with 0008 passed, which makes a problem in that window unlikely, but it does not prove there is none. The reboot and VGA toggle test for 0006 covers the cases I could think of, not every device.
 - 0007 relies on every write to an overlay going through that overlay's block node, which bumps its write counter. Writes made below the node, or a future change to how the counter works, would break that.
 - The guest image has Ubuntu's automatic updates turned on. They can restart Redis in the middle of a run, which drops memtier's connections. The harness now stops them after each boot (`quiet_guest()` in `scripts/harness/colo.py`), but they may have run during some earlier measurements.
 

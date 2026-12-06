@@ -1,0 +1,213 @@
+From d60ec2772a516265c1a355a11328d334541e3290 Mon Sep 17 00:00:00 2001
+From: KJLavender <eric040986@gmail.com>
+Date: Mon, 7 Dec 2026 02:29:38 +0800
+Subject: [PATCH] migration/colo: let the primary resume before the secondary
+ has loaded (experiment)
+
+The primary stays stopped until the secondary sends VMSTATE_LOADED,
+that is, until the secondary has reset its devices, loaded the new
+state, done its disk checkpoint and restarted.  With the earlier fixes
+this wait is about 2.5 ms of a 4.5 ms pause.
+
+Once the secondary has the whole state (VMSTATE_RECEIVED) and
+colo-compare has released the old epoch's packets, the primary can run
+again.  colo-compare holds the primary's new packets until the
+secondary produces the same ones, so no output of the new epoch reaches
+a client before the secondary has caught up.  VMSTATE_LOADED is read at
+the start of the next checkpoint instead.
+
+The primary's new disk writes reach the secondary over NBD and must not
+be applied before the secondary empties its hidden disk; otherwise the
+backup of the overwritten data is lost, and qcow2 sees the overlay
+written while it is being emptied ('First cluster in emptied image is
+in use').  Holding the BQL does not prevent this, because the reset,
+the load and bdrv_make_empty() poll the main AioContext, which runs the
+NBD export's requests.  The secondary therefore drains all block nodes
+from before it sends VMSTATE_RECEIVED until its disk checkpoint is
+done; the NBD export stops taking requests while drained.
+
+Only enabled with QEMU_COLO_EARLY_RESUME=1 on both sides.  Adds the
+trace event colo_checkpoint_primary_loaded_late.
+---
+ migration/colo.c       | 86 +++++++++++++++++++++++++++++++++++++++---
+ migration/trace-events |  1 +
+ 2 files changed, 82 insertions(+), 5 deletions(-)
+
+diff --git a/migration/colo.c b/migration/colo.c
+index 68ec400906..9b0795a83d 100644
+--- a/migration/colo.c
++++ b/migration/colo.c
+@@ -415,6 +415,36 @@ static int64_t colo_lap_us(int64_t *ts)
+     return lap;
+ }
+ 
++/*
++ * The primary normally stays stopped until the secondary has reset, loaded
++ * and restarted (VMSTATE_LOADED).  Once the secondary has the whole state
++ * (VMSTATE_RECEIVED) and colo-compare has released the old epoch's packets,
++ * the primary can run again: colo-compare holds its new packets until the
++ * secondary produces the same ones, so nothing from the new epoch reaches a
++ * client early.  LOADED is then read at the start of the next checkpoint.
++ *
++ * Disk: the primary's new writes reach the secondary over NBD, and must not
++ * be applied before the secondary empties its hidden disk, or the backup of
++ * the overwritten data is lost (and qcow2 notices the overlay being written
++ * while it is emptied).  The secondary drains all block nodes before it
++ * sends RECEIVED and until its disk checkpoint is done, so its NBD export
++ * does not take requests meanwhile.
++ *
++ * Experimental: QEMU_COLO_EARLY_RESUME=1, on both sides.
++ */
++static bool colo_early_resume(void)
++{
++    static int early = -1;
++
++    if (early < 0) {
++        early = getenv("QEMU_COLO_EARLY_RESUME") != NULL;
++    }
++    return early;
++}
++
++/* primary: the last checkpoint's VMSTATE_LOADED has not been read yet */
++static bool colo_loaded_pending;
++
+ static int colo_do_checkpoint_transaction(MigrationState *s,
+                                           QIOChannelBuffer *bioc,
+                                           QEMUFile *fb)
+@@ -426,6 +456,17 @@ static int colo_do_checkpoint_transaction(MigrationState *s,
+     int64_t loaded_wait_us;
+     int ret = -1;
+ 
++    if (colo_loaded_pending) {
++        lap_ts = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
++        colo_receive_check_message(s->rp_state.from_dst_file,
++                                   COLO_MESSAGE_VMSTATE_LOADED, &local_err);
++        if (local_err) {
++            goto out;
++        }
++        colo_loaded_pending = false;
++        trace_colo_checkpoint_primary_loaded_late(colo_lap_us(&lap_ts));
++    }
++
+     colo_send_message(s->to_dst_file, COLO_MESSAGE_CHECKPOINT_REQUEST,
+                       &local_err);
+     if (local_err) {
+@@ -546,10 +587,14 @@ static int colo_do_checkpoint_transaction(MigrationState *s,
+     }
+     compare_us = colo_lap_us(&lap_ts);
+ 
+-    colo_receive_check_message(s->rp_state.from_dst_file,
+-                       COLO_MESSAGE_VMSTATE_LOADED, &local_err);
+-    if (local_err) {
+-        goto out;
++    if (colo_early_resume()) {
++        colo_loaded_pending = true;
++    } else {
++        colo_receive_check_message(s->rp_state.from_dst_file,
++                           COLO_MESSAGE_VMSTATE_LOADED, &local_err);
++        if (local_err) {
++            goto out;
++        }
+     }
+     loaded_wait_us = colo_lap_us(&lap_ts);
+ 
+@@ -628,6 +673,7 @@ static void colo_process_checkpoint(MigrationState *s)
+     }
+ 
+     failover_init_state();
++    colo_loaded_pending = false;
+ 
+     packets_compare_notifier.notify = colo_compare_notify_checkpoint;
+     colo_compare_register_notifier(&packets_compare_notifier);
+@@ -738,6 +784,7 @@ static void colo_incoming_process_checkpoint(MigrationIncomingState *mis,
+     int64_t repl_us, filters_us, start_us, commit_us;
+     uint64_t updates_ts, reset_updates, load_updates;
+     bool batch = colo_batch_memory_updates();
++    bool early = colo_early_resume();
+     int ret;
+ 
+     bql_lock();
+@@ -795,14 +842,31 @@ static void colo_incoming_process_checkpoint(MigrationIncomingState *mis,
+     qio_channel_io_seek(QIO_CHANNEL(bioc), 0, 0, NULL);
+     devstate_us = colo_lap_us(&lap_ts);
+ 
++    /*
++     * See colo_early_resume(): the primary may run (and write to our disk over
++     * NBD) as soon as it has VMSTATE_RECEIVED.  Holding the BQL is not enough,
++     * because the reset, the load and bdrv_make_empty() poll the main
++     * AioContext, which runs NBD requests.  Drain everything until the disk
++     * checkpoint is done: the NBD export stops reading requests meanwhile.
++     */
++    if (early) {
++        bql_lock();
++        bdrv_drain_all_begin();
++    }
+     colo_send_message(mis->to_src_file, COLO_MESSAGE_VMSTATE_RECEIVED,
+                  &local_err);
+     if (local_err) {
++        if (early) {
++            bdrv_drain_all_end();
++            bql_unlock();
++        }
+         error_propagate(errp, local_err);
+         return;
+     }
+ 
+-    bql_lock();
++    if (!early) {
++        bql_lock();
++    }
+     lock_us = colo_lap_us(&lap_ts);
+     vmstate_loading = true;
+     /*
+@@ -836,6 +900,9 @@ static void colo_incoming_process_checkpoint(MigrationIncomingState *mis,
+     commit_us = colo_lap_us(&lap_ts);
+     if (ret < 0) {
+         vmstate_loading = false;
++        if (early) {
++            bdrv_drain_all_end();
++        }
+         bql_unlock();
+         return;
+     }
+@@ -844,6 +911,9 @@ static void colo_incoming_process_checkpoint(MigrationIncomingState *mis,
+     if (local_err) {
+         error_propagate(errp, local_err);
+         vmstate_loading = false;
++        if (early) {
++            bdrv_drain_all_end();
++        }
+         bql_unlock();
+         return;
+     }
+@@ -853,9 +923,15 @@ static void colo_incoming_process_checkpoint(MigrationIncomingState *mis,
+     if (local_err) {
+         error_propagate(errp, local_err);
+         vmstate_loading = false;
++        if (early) {
++            bdrv_drain_all_end();
++        }
+         bql_unlock();
+         return;
+     }
++    if (early) {
++        bdrv_drain_all_end();
++    }
+     repl_us = colo_lap_us(&lap_ts);
+     /* Notify all filters of all NIC to do checkpoint */
+     colo_notify_filters_event(COLO_EVENT_CHECKPOINT, &local_err);
+diff --git a/migration/trace-events b/migration/trace-events
+index e4c1a9c643..2532d1840f 100644
+--- a/migration/trace-events
++++ b/migration/trace-events
+@@ -349,6 +349,7 @@ colo_receive_message(const char *msg) "Receive '%s' message"
+ colo_checkpoint_primary(uint64_t vmsd_bytes, int64_t save_us, int64_t downtime_us) "vmsd_bytes=%" PRIu64 " save_us=%" PRIi64 " downtime_us=%" PRIi64
+ colo_checkpoint_secondary(uint64_t vmsd_bytes, int64_t load_us, int64_t downtime_us) "vmsd_bytes=%" PRIu64 " load_us=%" PRIi64 " downtime_us=%" PRIi64
+ colo_checkpoint_primary_breakdown(int64_t repl_us, int64_t save_us, int64_t ram_us, int64_t send_us, int64_t recv_wait_us, int64_t compare_us, int64_t loaded_wait_us) "repl_us=%" PRIi64 " save_us=%" PRIi64 " ram_us=%" PRIi64 " send_us=%" PRIi64 " recv_wait_us=%" PRIi64 " compare_us=%" PRIi64 " loaded_wait_us=%" PRIi64
++colo_checkpoint_primary_loaded_late(int64_t wait_us) "wait_us=%" PRIi64
+ colo_checkpoint_secondary_mr(uint64_t reset_updates, uint64_t load_updates, int64_t commit_us) "reset_updates=%" PRIu64 " load_updates=%" PRIu64 " commit_us=%" PRIi64
+ colo_checkpoint_secondary_breakdown(int64_t wait_us, int64_t ram_us, int64_t devstate_us, int64_t lock_us, int64_t reset_us, int64_t flush_us, int64_t load_us, int64_t repl_us, int64_t filters_us, int64_t start_us) "wait_us=%" PRIi64 " ram_us=%" PRIi64 " devstate_us=%" PRIi64 " lock_us=%" PRIi64 " reset_us=%" PRIi64 " flush_us=%" PRIi64 " load_us=%" PRIi64 " repl_us=%" PRIi64 " filters_us=%" PRIi64 " start_us=%" PRIi64
+ 
+-- 
+2.53.0
+

@@ -1,0 +1,42 @@
+[07:00:36] failover test all: QEMU_COLO_BATCH_MR=1 QEMU_COLO_NODELAY=1 QEMU_REPLICATION_SKIP_EMPTY=1
+[07:00:36] both VMs stopped
+[07:00:36] secondary ready
+[07:00:38] COLO running (primary migrate status=colo, secondary={'last-mode': 'none', 'mode': 'secondary', 'reason': 'none'})
+[07:00:51] guest reachable over ssh
+[07:00:53] guest auto-updates: masked masked
+[07:01:01] round 1: killing primary after 6.1 s of writes
+[07:01:01] secondary took over: status=running colo={'last-mode': 'secondary', 'mode': 'none', 'reason': 'request'}
+[07:01:02] PASS round 1: every block matches the guest's own log blocks=1024 bad=0 writes=203 
+[07:01:06] PASS round 1: fio write+verify after failover 1
+[07:01:06] both VMs stopped
+[07:01:06] both VMs stopped
+[07:01:06] secondary ready
+[07:01:07] COLO running (primary migrate status=colo, secondary={'last-mode': 'none', 'mode': 'secondary', 'reason': 'none'})
+[07:01:22] guest reachable over ssh
+[07:01:23] guest auto-updates: masked masked
+[07:01:31] round 2: killing primary after 6.0 s of writes
+[07:01:32] secondary took over: status=running colo={'last-mode': 'secondary', 'mode': 'none', 'reason': 'request'}
+[07:01:32] PASS round 2: every block matches the guest's own log blocks=1024 bad=0 writes=219 
+[07:01:36] PASS round 2: fio write+verify after failover 1
+[07:01:36] both VMs stopped
+[07:01:36] both VMs stopped
+[07:01:36] secondary ready
+[07:01:38] COLO running (primary migrate status=colo, secondary={'last-mode': 'none', 'mode': 'secondary', 'reason': 'none'})
+[07:01:51] guest reachable over ssh
+[07:01:53] guest auto-updates: masked masked
+[07:02:07] round 3: killing primary after 11.5 s of writes
+[07:02:07] secondary took over: status=running colo={'last-mode': 'secondary', 'mode': 'none', 'reason': 'request'}
+[07:02:08] PASS round 3: every block matches the guest's own log blocks=1024 bad=0 writes=407 
+[07:02:11] PASS round 3: fio write+verify after failover 1
+[07:02:11] both VMs stopped
+[07:02:11] both VMs stopped
+[07:02:11] secondary ready
+[07:02:13] COLO running (primary migrate status=colo, secondary={'last-mode': 'none', 'mode': 'secondary', 'reason': 'none'})
+[07:02:27] guest reachable over ssh
+[07:02:28] guest auto-updates: masked masked
+[07:02:40] round 4: killing primary after 9.7 s of writes
+[07:02:40] secondary took over: status=running colo={'last-mode': 'secondary', 'mode': 'none', 'reason': 'request'}
+[07:02:41] PASS round 4: every block matches the guest's own log blocks=1024 bad=0 writes=343 
+[07:02:44] PASS round 4: fio write+verify after failover 1
+[07:02:45] both VMs stopped
+[07:02:45] FAILOVER all PASSED

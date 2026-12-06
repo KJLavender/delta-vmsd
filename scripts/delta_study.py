@@ -37,18 +37,21 @@ PRI_KEYS = ["repl_us", "save_us", "ram_us", "send_us", "recv_wait_us", "compare_
             "loaded_wait_us"]
 SEC_KEYS = ["wait_us", "ram_us", "devstate_us", "lock_us", "reset_us", "flush_us", "load_us",
             "repl_us", "filters_us", "start_us"]
-PRI = re.compile(r"colo_checkpoint_primary_breakdown " + " ".join(f"{k}=(-?\d+)" for k in PRI_KEYS))
-SEC = re.compile(r"colo_checkpoint_secondary_breakdown " + " ".join(f"{k}=(-?\d+)" for k in SEC_KEYS))
+PRI = re.compile(r"colo_checkpoint_primary_breakdown " + " ".join(rf"{k}=(-?\d+)" for k in PRI_KEYS))
+SEC = re.compile(r"colo_checkpoint_secondary_breakdown " + " ".join(rf"{k}=(-?\d+)" for k in SEC_KEYS))
 DOWN = re.compile(r"colo_checkpoint_primary vmsd_bytes=(\d+) save_us=-?\d+ downtime_us=(-?\d+)")
 MR = re.compile(r"colo_checkpoint_secondary_mr reset_updates=(\d+) load_updates=(\d+) "
                 r"commit_us=(-?\d+)")
 MR_KEYS = ["reset_updates", "load_updates", "commit_us"]
 SDOWN = re.compile(r"colo_checkpoint_secondary vmsd_bytes=\d+ load_us=-?\d+ downtime_us=(-?\d+)")
+# QEMU_COLO_EARLY_RESUME=1: the wait for the last VMSTATE_LOADED at the start
+# of the next checkpoint (the primary is running then)
+LATE = re.compile(r"colo_checkpoint_primary_loaded_late wait_us=(-?\d+)")
 
 BREAKDOWN_FIELDS = (["label", "rep", "epoch_ms", "workload", "checkpoints", "vmsd_bytes",
                      "downtime_us", "s_downtime_us", "metric", "value"]
                     + [f"p_{k}" for k in PRI_KEYS] + [f"s_{k}" for k in SEC_KEYS]
-                    + [f"s_{k}" for k in MR_KEYS])
+                    + [f"s_{k}" for k in MR_KEYS] + ["p_loaded_late_us"])
 
 
 def guarded_window(patterns, fn):
@@ -73,10 +76,12 @@ def timing_window(workload, duration):
     down = [m.groups() for m in map(DOWN.search, lines["primary"]) if m]
     sdown = [int(m.group(1)) for m in map(SDOWN.search, lines["secondary"]) if m]
     mr = [m.groups() for m in map(MR.search, lines["secondary"]) if m]
+    late = [int(m.group(1)) for m in map(LATE.search, lines["primary"]) if m]
     row = {"metric": metric, "value": value, "checkpoints": len(down),
            "vmsd_bytes": statistics.fmean(int(b) for b, _ in down) if down else "",
            "downtime_us": statistics.fmean(int(d) for _, d in down) if down else "",
-           "s_downtime_us": statistics.fmean(sdown) if sdown else ""}
+           "s_downtime_us": statistics.fmean(sdown) if sdown else "",
+           "p_loaded_late_us": statistics.fmean(late) if late else ""}
     for i, k in enumerate(PRI_KEYS):
         row[f"p_{k}"] = statistics.fmean(int(g[i]) for g in pri) if pri else ""
     for i, k in enumerate(SEC_KEYS):

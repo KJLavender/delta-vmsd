@@ -103,19 +103,34 @@ def toggle(seconds):
         check("toggle: setpci available in guest", False, "install pciutils")
         return
     flips = int(seconds / 0.01)
-    # bit 1 of COMMAND = memory space enable; end with it set again
+    # bit 1 of COMMAND = memory space enable; end with it set again.  The loop
+    # writes its progress every 100 rounds, so a slow loop can be told apart
+    # from a stuck guest.
+    colo.ssh("rm -f /root/toggle.done /root/toggle.progress", check=False)
+    start = time.time()
     colo.ssh(f"nohup bash -c 'for i in $(seq {flips}); do "
              f"setpci -s 00:02.0 COMMAND=0000:0002; sleep 0.005; "
-             f"setpci -s 00:02.0 COMMAND=0002:0002; sleep 0.005; done; "
+             f"setpci -s 00:02.0 COMMAND=0002:0002; sleep 0.005; "
+             f"[ $((i % 100)) = 0 ] && echo $i > /root/toggle.progress; done; "
              f"echo done > /root/toggle.done' > /dev/null 2>&1 &", check=False)
     fio_verify("toggle", seconds=seconds)
-    deadline = time.time() + 120
-    while time.time() < deadline and \
-            colo.ssh("cat /root/toggle.done 2>/dev/null", check=False).strip() != "done":
+    done, last, last_change = False, None, time.time()
+    while time.time() - start < 900:
+        out = colo.ssh("cat /root/toggle.done /root/toggle.progress 2>/dev/null",
+                       check=False).split()
+        if "done" in out:
+            done = True
+            break
+        if out and out[-1] != last:
+            last, last_change = out[-1], time.time()
+        elif time.time() - last_change > 60:
+            break           # no progress for a minute: stuck
         time.sleep(2)
+    colo.log(f"toggle: {'finished' if done else 'stopped at ' + str(last)} of {flips} rounds "
+             f"after {time.time() - start:.0f} s")
     cmd = colo.ssh("setpci -s 00:02.0 COMMAND", check=False).strip()
     check("toggle: loop finished, VGA memory decode back on",
-          cmd and int(cmd, 16) & 2, f"COMMAND={cmd}")
+          done and cmd and int(cmd, 16) & 2, f"COMMAND={cmd}")
 
 
 def main():
