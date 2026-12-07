@@ -1,0 +1,67 @@
+From 5ff3dcc956cb20a9f6ee5ca90475a31afce5a379 Mon Sep 17 00:00:00 2001
+From: KJLavender <eric040986@gmail.com>
+Date: Mon, 7 Dec 2026 08:31:48 +0800
+Subject: [PATCH] system/cpus: skip the disk flush when stopping for a COLO
+ checkpoint (experiment)
+
+vm_stop() drains and then flushes all block devices.  A COLO checkpoint
+stops the VM every few milliseconds and needs the drain, so that every
+write has completed on both sides, but not the flush to stable storage:
+the guest's own flush requests are still flushed as usual, and the side
+that survives a failure reads its disk through its own page cache.  On
+the primary the flush also goes over NBD to the secondary; it is about
+0.46 ms of a 2.1 ms pause in this setup.
+
+Only enabled with QEMU_COLO_NO_STOP_FLUSH=1, and only for stops to
+RUN_STATE_COLO.
+---
+ system/cpus.c | 25 +++++++++++++++++++++++--
+ 1 file changed, 23 insertions(+), 2 deletions(-)
+
+diff --git a/system/cpus.c b/system/cpus.c
+index 149d926d77..170d9ea4b4 100644
+--- a/system/cpus.c
++++ b/system/cpus.c
+@@ -293,6 +293,16 @@ bool vm_get_suspended(void)
+     return vm_was_suspended;
+ }
+ 
++static bool colo_skip_stop_flush(void)
++{
++    static int skip = -1;
++
++    if (skip < 0) {
++        skip = getenv("QEMU_COLO_NO_STOP_FLUSH") != NULL;
++    }
++    return skip;
++}
++
+ static int do_vm_stop(RunState state, bool send_stop)
+ {
+     int ret = 0;
+@@ -319,9 +329,20 @@ static int do_vm_stop(RunState state, bool send_stop)
+     /*
+      * Even if vm_state_notify() return failure,
+      * it would be better to flush as before.
++     *
++     * A COLO checkpoint stops the VM every few milliseconds.  It needs the
++     * disks drained, so that every write is done on both sides, but not
++     * flushed to stable storage: the guest's own flush requests are still
++     * flushed as usual, and the side that survives a failure reads its
++     * disk through its own page cache.  Experimental:
++     * QEMU_COLO_NO_STOP_FLUSH=1 skips the flush for those stops.
+      */
+-    ret |= bdrv_flush_all();
+-    trace_vm_stop_flush_all(ret);
++    if (state == RUN_STATE_COLO && colo_skip_stop_flush()) {
++        trace_vm_stop_flush_all(0);
++    } else {
++        ret |= bdrv_flush_all();
++        trace_vm_stop_flush_all(ret);
++    }
+     trace_vm_stop_timing(t1 - t0, t2 - t1, t3 - t2, get_clock() - t3);
+ 
+     return ret;
+-- 
+2.53.0
+

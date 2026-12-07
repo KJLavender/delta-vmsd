@@ -127,6 +127,23 @@ At 100 ms most of the pause under load is copying RAM, so the gain there is smal
 
 All checks passed with 0010 on: two 10-minute soaks with failover (with virtio-serial, virtio-rng, virtio-balloon and virtio-scsi added to the VM), the reboot and VGA toggle test (the loop finished in 386 s), and 30 failover rounds at 5 ms checkpoints: 10 killing the primary, 10 killing the secondary, and 10 killing the secondary with early resume off. In that last set the primary stays stopped while the secondary loads, so most kills land while the primary's devices are paused. In every round of the last two sets the guest kept writing after the primary took over alone, so its virtqueues were working again.
 
+### Sixth round: no disk flush on checkpoint stops
+
+After the fifth round, the largest part of the primary's stop was `bdrv_flush_all()`, about 0.46 ms. `vm_stop()` flushes every disk to stable storage, which on the primary also sends a flush over NBD to the secondary. A checkpoint needs the drain that comes right before it, so every write has finished on both sides, but not the flush. The guest's own flush requests are still flushed as usual, so what the guest was promised does not change. And the side that survives a failure reads its disk through its own page cache, so it sees every finished write without a flush. Patch 0011 skips the flush for stops to the COLO checkpoint state.
+
+Same setup, everything from the earlier rounds on in both builds, same run, mean of 2 runs:
+
+| Checkpoint interval | Workload | Fifth round, all on | + no flush on stop |
+|---|---|---:|---:|
+| 5 ms | Idle, pause | 2.1 ms | 1.6 ms |
+| 5 ms | Apache, requests/s | 520 | 542 |
+| 5 ms | Redis (memtier), ops/s | 14,641 | 15,291 |
+| 100 ms | Idle, pause | 2.6 ms | 2.1 ms |
+| 100 ms | Apache, requests/s | 1,778 | 1,809 |
+| 100 ms | Redis (memtier), ops/s | 22,778 | 22,956 |
+
+Two 10-minute soaks with failover and 20 failover rounds at 5 ms checkpoints (10 killing each side) passed, including every disk check.
+
 ## What is in the repo
 
 | Path | Contents |
@@ -142,6 +159,7 @@ All checks passed with 0010 on: two 10-minute soaks with failover (with virtio-s
 | `results/phase3/` | Third round (skip emptying the replication disks), and its soak test logs |
 | `results/phase4/` | Fourth round (primary does not wait for "loaded"), soak and risk test logs |
 | `results/phase5/` | Fifth round (keep ioeventfds), `vm_stop()`/`vm_start()` profiles, soak, failover and risk test logs |
+| `results/phase6/` | Sixth round (no flush on checkpoint stops), soak and failover logs |
 
 The patches:
 
@@ -157,8 +175,9 @@ The patches:
 | 0008 | Let the primary resume once the secondary has received the state, without waiting for it to load; the secondary drains its disks until its disk checkpoint is done (turn on with `QEMU_COLO_EARLY_RESUME=1` on both sides) |
 | 0009 | Trace events that time `vm_stop()`, `vm_start()`, each VM state handler, virtio's ioeventfd changes and each KVM VM ioctl |
 | 0010 | Keep virtio ioeventfds and irqfds registered with KVM across the primary's checkpoint stops (turn on with `QEMU_COLO_LIGHT_STOP=1`) |
+| 0011 | Skip `vm_stop()`'s disk flush for COLO checkpoint stops (turn on with `QEMU_COLO_NO_STOP_FLUSH=1`) |
 
-0004 to 0008 and 0010 are switched by environment variables so one binary can be compared with and without them.
+0004 to 0008, 0010 and 0011 are switched by environment variables so one binary can be compared with and without them.
 
 ## How to run it
 
@@ -182,14 +201,15 @@ You need Linux (or WSL2) with KVM, root, and the tools `ab` (apache2-utils) and 
        --epochs 5,100 --workloads idle,ab,memtier8 --reps 3 --duration 30 --out-dir results
    python3 scripts/analyze.py results
    ```
-   `scripts/run_phase1.sh`, `run_phase1b.sh`, `run_throughput.sh`, `run_phase2.sh`, `run_risk.sh`, `run_phase3.sh`, `run_phase4.sh` and `run_phase5.sh` run the full sets. They also wait for and take a host lock (`/root/colo/HOST_BUSY`), because only one COLO pair can run on a host at a time: the pair uses fixed ports, tap devices and the guest IP.
+   `scripts/run_phase1.sh`, `run_phase1b.sh`, `run_throughput.sh`, `run_phase2.sh`, `run_risk.sh`, `run_phase3.sh`, `run_phase4.sh`, `run_phase5.sh` and `run_phase6.sh` run the full sets. They also wait for and take a host lock (`/root/colo/HOST_BUSY`), because only one COLO pair can run on a host at a time: the pair uses fixed ports, tap devices and the guest IP.
 
 The raw trace logs (`results/raw/`, about 85 MB) are not in the repo. The scripts write them again.
 
 ## Limits
 
 - Everything ran on one PC inside WSL2 with nested KVM. Absolute times are higher than on a real server, so compare numbers within a table. The primary and secondary talk over loopback, so a real network would add transfer time.
-- Patches 0004 to 0010 are experiments for this study, not reviewed QEMU changes. The reboot and VGA toggle test for 0006 covers the cases I could think of, not every device.
+- Patches 0004 to 0011 are experiments for this study, not reviewed QEMU changes.
+- 0011 assumes COLO's failure model: one host fails and the other one carries on. If both hosts lose power at once, writes the guest never flushed can be lost, which a guest has to expect anyway, but the disk images are also not flushed at each checkpoint any more. The reboot and VGA toggle test for 0006 covers the cases I could think of, not every device.
 - Downtimes in the first four rounds leave out `vm_stop()` (see the fifth round). On the fourth-round build that was about 2 ms per checkpoint; with patch 0010 it is about 0.7 ms.
 - 0008 changes when the primary runs relative to the secondary. `scripts/failover_test.py` kills the primary at random moments and then checks the disk, but it cannot choose the exact moment. With everything on, the window where the primary already runs and the secondary is still loading is about 2 ms of a roughly 7 ms checkpoint cycle. That is why it also ran with a slow secondary, where the window covers most of the cycle. 24 random failovers with 0008 passed, which makes a problem in that window unlikely, but it does not prove there is none.
 - 0010 is only implemented for devices that use virtio's generic ioeventfd handling and for virtio-blk. Others, such as virtio-scsi, keep the normal stop. It was tested with virtio-net, virtio-blk, virtio-serial, virtio-rng, virtio-balloon and virtio-scsi present, not with vhost or iothreads.

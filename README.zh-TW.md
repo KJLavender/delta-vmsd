@@ -127,6 +127,23 @@ Patch 0009 是用來找出這些問題的 trace event（`scripts/profile_stopsta
 
 開著 0010 的所有檢查都通過：兩次 10 分鐘負載測試加 failover（VM 另外加了 virtio-serial、virtio-rng、virtio-balloon、virtio-scsi）、重開機和 VGA 切換測試（迴圈 386 秒跑完），以及 checkpoint 間隔 5 ms 下 30 輪 failover：10 輪 kill primary、10 輪 kill secondary、10 輪關掉 early resume 再 kill secondary。最後這組的 primary 會停著等 secondary 載入，所以大部分的 kill 會發生在 primary 的裝置暫停的時候。後兩組的每一輪，primary 自己接手之後 guest 都繼續在寫，代表它的 virtqueue 有恢復正常運作。
 
+### 第六輪：checkpoint 停止時不 flush 磁碟
+
+第五輪之後，primary 的 stop 裡最大的一塊是 `bdrv_flush_all()`，大約 0.46 ms。`vm_stop()` 會把每個磁碟 flush 到穩定儲存，在 primary 上還會透過 NBD 送一個 flush 給 secondary。checkpoint 需要的是 flush 前面那一步 drain，讓每個寫入在兩邊都完成，但不需要 flush。guest 自己發出的 flush 請求還是照常處理，所以對 guest 承諾的事情沒有改變。而故障後倖存的那一邊是透過自己的 page cache 讀磁碟，不用 flush 也看得到每個已完成的寫入。Patch 0011 在停止到 COLO checkpoint 狀態時跳過這個 flush。
+
+環境相同，兩個版本都開著前幾輪的全部修改，同一次執行，2 次平均：
+
+| checkpoint 間隔 | workload | 第五輪全開 | + 停止時不 flush |
+|---|---|---:|---:|
+| 5 ms | 閒置，暫停時間 | 2.1 ms | 1.6 ms |
+| 5 ms | Apache，每秒請求數 | 520 | 542 |
+| 5 ms | Redis（memtier），每秒操作數 | 14,641 | 15,291 |
+| 100 ms | 閒置，暫停時間 | 2.6 ms | 2.1 ms |
+| 100 ms | Apache，每秒請求數 | 1,778 | 1,809 |
+| 100 ms | Redis（memtier），每秒操作數 | 22,778 | 22,956 |
+
+兩次 10 分鐘負載測試加 failover，以及 checkpoint 間隔 5 ms 下 20 輪 failover（兩邊各 kill 10 次）都通過，所有磁碟檢查也都通過。
+
 ## Repo 內容
 
 | 路徑 | 內容 |
@@ -142,6 +159,7 @@ Patch 0009 是用來找出這些問題的 trace event（`scripts/profile_stopsta
 | `results/phase3/` | 第三輪（沒寫入就不清空 replication 磁碟）和它的負載測試 log |
 | `results/phase4/` | 第四輪（primary 不等「載入完成」），負載測試和風險測試的 log |
 | `results/phase5/` | 第五輪（保留 ioeventfd）、`vm_stop()`/`vm_start()` 的 profile、負載、failover 和風險測試的 log |
+| `results/phase6/` | 第六輪（checkpoint 停止時不 flush）、負載和 failover 測試的 log |
 
 各個 patch：
 
@@ -157,8 +175,9 @@ Patch 0009 是用來找出這些問題的 trace event（`scripts/profile_stopsta
 | 0008 | secondary 收到狀態後 primary 就繼續跑，不等它載入完；secondary 在磁碟 checkpoint 做完前 drain 磁碟（兩邊都要設 `QEMU_COLO_EARLY_RESUME=1`） |
 | 0009 | 計時用的 trace event：`vm_stop()`、`vm_start()`、每個 VM 狀態 handler、virtio 的 ioeventfd 變動、每個 KVM VM ioctl |
 | 0010 | primary 在 checkpoint 停止時，把 virtio 的 ioeventfd 和 irqfd 留在 KVM 裡（用 `QEMU_COLO_LIGHT_STOP=1` 打開） |
+| 0011 | COLO checkpoint 停止時跳過 `vm_stop()` 的磁碟 flush（用 `QEMU_COLO_NO_STOP_FLUSH=1` 打開） |
 
-0004 到 0008 和 0010 用環境變數開關，這樣同一個 binary 就能比較有開和沒開的差別。
+0004 到 0008、0010、0011 用環境變數開關，這樣同一個 binary 就能比較有開和沒開的差別。
 
 ## 怎麼跑
 
@@ -182,14 +201,15 @@ Patch 0009 是用來找出這些問題的 trace event（`scripts/profile_stopsta
        --epochs 5,100 --workloads idle,ab,memtier8 --reps 3 --duration 30 --out-dir results
    python3 scripts/analyze.py results
    ```
-   `scripts/run_phase1.sh`、`run_phase1b.sh`、`run_throughput.sh`、`run_phase2.sh`、`run_risk.sh`、`run_phase3.sh`、`run_phase4.sh`、`run_phase5.sh` 會跑完整的組合。它們也會等待並取得 host 鎖（`/root/colo/HOST_BUSY`），因為一台機器同時只能跑一組 COLO：這組 VM 用的是固定的 port、tap 裝置和 guest IP。
+   `scripts/run_phase1.sh`、`run_phase1b.sh`、`run_throughput.sh`、`run_phase2.sh`、`run_risk.sh`、`run_phase3.sh`、`run_phase4.sh`、`run_phase5.sh`、`run_phase6.sh` 會跑完整的組合。它們也會等待並取得 host 鎖（`/root/colo/HOST_BUSY`），因為一台機器同時只能跑一組 COLO：這組 VM 用的是固定的 port、tap 裝置和 guest IP。
 
 原始 trace log（`results/raw/`，約 85 MB）沒有放進 repo，重跑腳本就會重新產生。
 
 ## 限制
 
 - 全部在一台電腦的 WSL2 巢狀 KVM 裡跑，絕對時間會比真正的伺服器高，請在同一張表裡比較。primary 和 secondary 之間走 loopback，換成真實網路會多出傳輸時間。
-- Patch 0004 到 0010 是這個研究用的實驗，不是經過 QEMU 審查的修改。0006 的重開機和 VGA 切換測試涵蓋了我想得到的情況，不是每一種裝置都測過。
+- Patch 0004 到 0011 是這個研究用的實驗，不是經過 QEMU 審查的修改。
+- 0011 的前提是 COLO 的故障模型：一台主機故障，另一台繼續跑。如果兩台主機同時斷電，guest 沒 flush 過的寫入可能會遺失（這本來就是 guest 要預期的），但磁碟映像檔也不會再在每次 checkpoint 時 flush。0006 的重開機和 VGA 切換測試涵蓋了我想得到的情況，不是每一種裝置都測過。
 - 前四輪的停機時間都沒算到 `vm_stop()`（見第五輪）。在第四輪的版本上這段大約是每次 checkpoint 2 ms；開了 patch 0010 之後大約 0.7 ms。
 - 0010 只對使用 virtio 通用 ioeventfd 處理的裝置和 virtio-blk 實作，其他裝置（例如 virtio-scsi）還是走原本的 stop。測試時有 virtio-net、virtio-blk、virtio-serial、virtio-rng、virtio-balloon 和 virtio-scsi，沒有測 vhost 或 iothread。
 - 0008 改變了 primary 和 secondary 執行的先後。`scripts/failover_test.py` 會在隨機時間點 kill primary 再檢查磁碟，但沒辦法指定剛好在哪一刻。全部開啟時，「primary 已經在跑、secondary 還在載入」這段時間在大約 7 ms 的 checkpoint 週期裡只佔約 2 ms，所以另外用比較慢的 secondary 跑了一組，讓這段時間佔週期的大部分。開著 0008 的 24 次隨機 failover 都通過，代表這段時間出問題的可能性很低，但不能證明完全沒有。
