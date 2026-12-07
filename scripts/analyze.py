@@ -144,6 +144,15 @@ def main(results):
                "s_reset_us", "s_flush_us", "s_load_us", "s_repl_us", "s_filters_us",
                "s_start_us"])
 
+        if bd and any(r.get("p_pause_us") for r in bd):
+            table("## 1e. Primary: the whole pause, including vm_stop() (µs, mean over reps)",
+                  "`downtime` above starts after `vm_stop_force_state()` returns, so it "
+                  "leaves out the stop itself (pausing the vCPUs, VM state handlers, "
+                  "draining and flushing the disks). `pause` = `stop` + `downtime`; "
+                  "`start` (`vm_start()`) is already inside `downtime`.",
+                  ["pause", "stop", "downtime", "start"],
+                  ["p_pause_us", "p_stop_us", "downtime_us", "p_start_us"])
+
         if bd and "s_reset_updates" in bd[0]:
             table("## 1d. Secondary: memory map rebuilds per checkpoint (mean)",
                   "`reset` / `load` = commits that rebuilt the flat views or ioeventfds "
@@ -167,18 +176,21 @@ def main(results):
         for r in tp:
             tg[(int(r["epoch_ms"]), r["workload"], r["metric"])].append(r)
         labels = sorted({r["label"] for r in tp})
+        pause = all(r.get("p_pause_us") for r in tp)
+        dkey, dname = ("p_pause_us", "pause ms") if pause else ("downtime_us", "downtime ms")
         out += ["## 1c. Throughput and downtime (separate timing-only run)", "",
                 "Mean over reps; ab = requests/s (concurrency 100), memtier8 = ops/s "
-                "(8 clients, 4 threads, 1:9 set/get).", "",
+                "(8 clients, 4 threads, 1:9 set/get)."
+                + (" `pause` includes vm_stop() (table 1e)." if pause else ""), "",
                 "| epoch ms | workload | " + " | ".join(f"{lb} {k}" for lb in labels
-                                                        for k in ("value", "downtime ms")) + " |",
+                                                        for k in ("value", dname)) + " |",
                 "|---:|---|" + "---:|" * (2 * len(labels))]
         for (e, wl, metric), rs in sorted(tg.items()):
             cells = []
             for lb in labels:
                 sel = [r for r in rs if r["label"] == lb and r["value"] not in ("", None)]
                 cells.append(f"{fmean(float(r['value']) for r in sel):,.1f}" if sel else "")
-                cells.append(f"{fmean(float(r['downtime_us']) for r in sel) / 1000:.1f}" if sel else "")
+                cells.append(f"{fmean(float(r[dkey]) for r in sel) / 1000:.1f}" if sel else "")
             out.append(f"| {e} | {wl} ({metric}) | " + " | ".join(cells) + " |")
         out.append("")
 

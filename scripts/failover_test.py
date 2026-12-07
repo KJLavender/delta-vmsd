@@ -9,7 +9,9 @@ knows nothing about.  At 5 ms checkpoints the secondary is loading for about a
 third of the time, so random failovers land in that window often.
 
 Each round: start COLO, run a writer in the guest, kill the primary after a
-random delay, let the secondary take over, then check every block.  The
+random delay, let the secondary take over, then check every block.  With
+--kill secondary the primary continues alone instead; then the check mostly
+shows that the primary's devices still work after the failover.  The
 writer writes 1024 blocks in turn with O_DIRECT | O_DSYNC.  Each block holds
 "<seq> <time_ns> <random>", which the secondary would not produce again when
 it re-executes.  Before and after each write it appends a line to a log in
@@ -91,7 +93,34 @@ def put(path, text):
     colo.ssh(f"cat > {path} <<'PYEOF'\n{text}\nPYEOF")
 
 
-def one_round(n, delay):
+def failover_primary():
+    """The secondary died: drop the replication pieces and continue on the
+    primary (docs/system/qemu-colo.rst, "Primary Failover")."""
+    p = colo.qmp("primary")
+    p.cmd("x-blockdev-change", {"parent": "colo-disk0", "child": "children.1"})
+    p.cmd("blockdev-del", {"node-name": "nbd0"})
+    for obj in ("comp0", "iothread1", "m0", "redire0", "redire1"):
+        p.cmd("object-del", {"id": obj})
+    p.cmd("x-colo-lost-heartbeat")
+    deadline = time.time() + 30
+    while True:
+        st = p.cmd("query-status")["status"]
+        mode = p.cmd("query-colo-status")["mode"]
+        if st == "running" and mode == "none":
+            break
+        if time.time() > deadline:
+            raise RuntimeError(f"primary did not continue: {st} {mode}")
+        time.sleep(0.2)
+    colo.log(f"primary continues alone: status={st}")
+    p.close()
+
+
+def log_lines():
+    out = colo.ssh("wc -l < /dev/shm/fo.log", check=False).strip()
+    return int(out) if out.isdigit() else -1
+
+
+def one_round(n, delay, victim):
     colo.up(delay=100)
     colo.ssh("rm -f /root/fo.stop /dev/shm/fo.log && "
              f"dd if=/dev/zero of=/root/fo.dat bs=4096 count={BLOCKS} conv=fsync status=none")
@@ -103,9 +132,18 @@ def one_round(n, delay):
     colo.ssh("nohup python3 /root/fo_writer.py > /root/fo_writer.out 2>&1 &")
     wait = random.uniform(5, 15)
     time.sleep(wait)
-    colo.log(f"round {n}: killing primary after {wait:.1f} s of writes")
-    colo.kill("primary")
-    colo.failover_secondary()
+    colo.log(f"round {n}: killing {victim} after {wait:.1f} s of writes")
+    colo.kill(victim)
+    if victim == "primary":
+        colo.failover_secondary()
+    else:
+        failover_primary()
+    # the writer must keep going on the survivor (its virtqueues work)
+    before = log_lines()
+    time.sleep(3)
+    after = log_lines()
+    check(f"round {n}: guest keeps writing after failover", after > before >= 0,
+          f"log lines {before} -> {after}")
     colo.ssh("touch /root/fo.stop")
     deadline = time.time() + 30
     while time.time() < deadline and colo.ssh("pgrep -f fo_writer.py", check=False).strip():
@@ -129,13 +167,15 @@ def main():
     ap.add_argument("--label", required=True)
     ap.add_argument("--rounds", type=int, default=10)
     ap.add_argument("--delay", type=int, default=5, help="x-checkpoint-delay in ms")
+    ap.add_argument("--kill", choices=["primary", "secondary"], default="primary",
+                    help="which side dies; the other one takes over")
     args = ap.parse_args()
     flags = " ".join(f"{k}={v}" for k, v in sorted(os.environ.items()) if k.startswith("QEMU_COLO")
                      or k.startswith("QEMU_REPL"))
-    colo.log(f"failover test {args.label}: {flags}")
+    colo.log(f"failover test {args.label}: kill {args.kill}, {flags}")
     for n in range(1, args.rounds + 1):
         try:
-            one_round(n, args.delay)
+            one_round(n, args.delay, args.kill)
         except Exception as e:      # a round that breaks is a failure, keep going
             check(f"round {n}: completed", False, repr(e)[:300])
             colo.down()

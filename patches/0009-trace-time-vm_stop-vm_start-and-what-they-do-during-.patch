@@ -1,0 +1,423 @@
+From e75006da979f2f216afd4ec0517d8b9d156d262f Mon Sep 17 00:00:00 2001
+From: KJLavender <eric040986@gmail.com>
+Date: Mon, 7 Dec 2026 07:27:16 +0800
+Subject: [PATCH 09/10] trace: time vm_stop()/vm_start() and what they do
+ during COLO checkpoints
+
+The primary's COLO downtime trace starts after vm_stop_force_state()
+returns, so the stop itself (pausing the vCPUs, VM state handlers,
+draining and flushing the disks) was never counted.  Add trace events
+to see where the stop and the start spend their time:
+
+  colo_checkpoint_primary_stopstart  stop and start around a checkpoint
+  vm_stop_timing, vm_start_timing,   phases of do_vm_stop() and
+  vm_start_resume                    vm_prepare_start()/vm_start()
+  vm_state_notify_handler            each VM state handler (pointer, plus
+                                     vm_state_notify's address as a base)
+  virtio_vmstate_change_timing,      virtio: ioeventfd vs set_status,
+  virtio_ioeventfd_stop_timing,      memory commit vs cleanup, and the
+  virtio_blk_stop_timing             steps of virtio-blk's stop
+  memory_region_commit_timing        each memory transaction commit
+  kvm_vm_ioctl_timing                each KVM VM ioctl
+
+Diagnostic only; the clock is read even when the events are off.
+---
+ accel/kvm/kvm-all.c    |  2 ++
+ accel/kvm/trace-events |  1 +
+ hw/block/trace-events  |  3 +++
+ hw/block/virtio-blk.c  |  7 +++++++
+ hw/virtio/trace-events |  4 ++++
+ hw/virtio/virtio.c     | 17 ++++++++++++-----
+ migration/colo.c       |  6 +++++-
+ migration/trace-events |  1 +
+ system/cpus.c          | 11 +++++++++++
+ system/memory.c        |  7 +++++++
+ system/runstate.c      | 21 +++++++++++++++++++++
+ system/trace-events    |  7 +++++++
+ 12 files changed, 81 insertions(+), 6 deletions(-)
+
+diff --git a/accel/kvm/kvm-all.c b/accel/kvm/kvm-all.c
+index 5433a223e3..8f447f1695 100644
+--- a/accel/kvm/kvm-all.c
++++ b/accel/kvm/kvm-all.c
+@@ -3663,12 +3663,14 @@ int kvm_vm_ioctl(KVMState *s, unsigned long type, ...)
+     va_end(ap);
+ 
+     trace_kvm_vm_ioctl(type, arg);
++    int64_t t = get_clock();
+     accel_ioctl_begin();
+     ret = ioctl(s->vmfd, type, arg);
+     if (ret == -1) {
+         ret = -errno;
+     }
+     accel_ioctl_end();
++    trace_kvm_vm_ioctl_timing(type, get_clock() - t);
+     return ret;
+ }
+ 
+diff --git a/accel/kvm/trace-events b/accel/kvm/trace-events
+index 4a8921c632..797d1b1ee0 100644
+--- a/accel/kvm/trace-events
++++ b/accel/kvm/trace-events
+@@ -3,6 +3,7 @@
+ # kvm-all.c
+ kvm_ioctl(unsigned long type, void *arg) "type 0x%lx, arg %p"
+ kvm_vm_ioctl(unsigned long type, void *arg) "type 0x%lx, arg %p"
++kvm_vm_ioctl_timing(unsigned long type, int64_t ns) "type=0x%lx ns=%" PRId64
+ kvm_vcpu_ioctl(int cpu_index, unsigned long type, void *arg) "cpu_index %d, type 0x%lx, arg %p"
+ kvm_run_exit(int cpu_index, uint32_t reason) "cpu_index %d, reason %d"
+ kvm_device_ioctl(int fd, unsigned long type, void *arg) "dev fd %d, type 0x%lx, arg %p"
+diff --git a/hw/block/trace-events b/hw/block/trace-events
+index dbaa5ca6cb..b3ed5b46c1 100644
+--- a/hw/block/trace-events
++++ b/hw/block/trace-events
+@@ -111,3 +111,6 @@ swim_iwmctrl_read(int reg, const char *name, unsigned size, uint64_t value) "reg
+ swim_iwmctrl_write(int reg, const char *name, unsigned size, uint64_t value) "reg=%d [%s] size=%u value=0x%"PRIx64
+ swim_switch_to_ism(void) "switch from IWM to ISM mode"
+ swim_switch_to_iwm(void) "switch from ISM to IWM mode"
++
++# virtio-blk.c (timing)
++virtio_blk_stop_timing(int64_t detach_ns, int64_t notifiers_ns, int64_t drain_ns, int64_t aio_ctx_ns, int64_t guest_notifiers_ns) "detach_ns=%" PRId64 " notifiers_ns=%" PRId64 " drain_ns=%" PRId64 " aio_ctx_ns=%" PRId64 " guest_notifiers_ns=%" PRId64
+diff --git a/hw/block/virtio-blk.c b/hw/block/virtio-blk.c
+index 6b92066aff..6cf6b26281 100644
+--- a/hw/block/virtio-blk.c
++++ b/hw/block/virtio-blk.c
+@@ -1675,6 +1675,7 @@ static void virtio_blk_stop_ioeventfd(VirtIODevice *vdev)
+         return;
+     }
+     s->ioeventfd_stopping = true;
++    int64_t t0 = get_clock(), t1, t2, t3, t4, t5;
+ 
+     if (!blk_in_drain(s->conf.conf.blk)) {
+         for (i = 0; i < nvqs; i++) {
+@@ -1685,6 +1686,7 @@ static void virtio_blk_stop_ioeventfd(VirtIODevice *vdev)
+         }
+     }
+ 
++    t1 = get_clock();
+     /*
+      * Batch all the host notifiers in a single transaction to avoid
+      * quadratic time complexity in address_space_update_ioeventfds().
+@@ -1710,18 +1712,23 @@ static void virtio_blk_stop_ioeventfd(VirtIODevice *vdev)
+      * are not detached/attached anymore.
+      */
+     s->ioeventfd_started = false;
++    t2 = get_clock();
+ 
+     /* Wait for virtio_blk_dma_restart_bh() and in flight I/O to complete */
+     blk_drain(s->conf.conf.blk);
++    t3 = get_clock();
+ 
+     /*
+      * Try to switch bs back to the QEMU main loop. If other users keep the
+      * BlockBackend in the iothread, that's ok
+      */
+     blk_set_aio_context(s->conf.conf.blk, qemu_get_aio_context(), NULL);
++    t4 = get_clock();
+ 
+     /* Clean up guest notifier (irq) */
+     k->set_guest_notifiers(qbus->parent, nvqs, false);
++    t5 = get_clock();
++    trace_virtio_blk_stop_timing(t1 - t0, t2 - t1, t3 - t2, t4 - t3, t5 - t4);
+ 
+     s->ioeventfd_stopping = false;
+ }
+diff --git a/hw/virtio/trace-events b/hw/virtio/trace-events
+index 2a57edc21e..b18b3255b3 100644
+--- a/hw/virtio/trace-events
++++ b/hw/virtio/trace-events
+@@ -165,3 +165,7 @@ virtio_pmem_flush_done(int type) "fsync return=%d"
+ virtio_gpio_start(void) "start"
+ virtio_gpio_stop(void) "stop"
+ virtio_gpio_set_status(uint8_t status) "0x%x"
++
++# virtio.c (timing)
++virtio_vmstate_change_timing(const char *name, int running, int64_t bus_ns, int64_t status_ns) "%s running=%d bus_ns=%" PRId64 " status_ns=%" PRId64
++virtio_ioeventfd_stop_timing(const char *name, int64_t commit_ns, int64_t cleanup_ns) "%s commit_ns=%" PRId64 " cleanup_ns=%" PRId64
+diff --git a/hw/virtio/virtio.c b/hw/virtio/virtio.c
+index 078b7679dc..de9b31782b 100644
+--- a/hw/virtio/virtio.c
++++ b/hw/virtio/virtio.c
+@@ -3811,23 +3811,26 @@ static int virtio_vmstate_change(void *opaque, bool running, RunState state)
+     BusState *qbus = qdev_get_parent_bus(DEVICE(vdev));
+     VirtioBusClass *k = VIRTIO_BUS_GET_CLASS(qbus);
+     bool backend_run = running && virtio_device_started(vdev, vdev->status);
++    int64_t t0 = get_clock(), t1, t2;
++    int ret = 0;
+     vdev->vm_running = running;
+ 
+     if (backend_run) {
+         virtio_set_status(vdev, vdev->status);
+     }
++    t1 = get_clock();
+ 
+     if (k->vmstate_change) {
+         k->vmstate_change(qbus->parent, backend_run);
+     }
++    t2 = get_clock();
+ 
+     if (!backend_run) {
+-        int ret = virtio_set_status(vdev, vdev->status);
+-        if (ret) {
+-            return ret;
+-        }
++        ret = virtio_set_status(vdev, vdev->status);
+     }
+-    return 0;
++    trace_virtio_vmstate_change_timing(vdev->name, running, t2 - t1,
++                                       (t1 - t0) + (get_clock() - t2));
++    return ret;
+ }
+ 
+ void virtio_instance_init_common(Object *proxy_obj, void *data,
+@@ -4499,6 +4502,7 @@ static void virtio_device_stop_ioeventfd_impl(VirtIODevice *vdev)
+ {
+     VirtioBusState *qbus = VIRTIO_BUS(qdev_get_parent_bus(DEVICE(vdev)));
+     int n, r;
++    int64_t t0, t1;
+ 
+     /*
+      * Batch all the host notifiers in a single transaction to avoid
+@@ -4519,7 +4523,9 @@ static void virtio_device_stop_ioeventfd_impl(VirtIODevice *vdev)
+      * The transaction expects the ioeventfds to be open when it
+      * commits. Do it now, before the cleanup loop.
+      */
++    t0 = get_clock();
+     memory_region_transaction_commit();
++    t1 = get_clock();
+ 
+     for (n = 0; n < VIRTIO_QUEUE_MAX; n++) {
+         if (!virtio_queue_get_num(vdev, n)) {
+@@ -4527,6 +4533,7 @@ static void virtio_device_stop_ioeventfd_impl(VirtIODevice *vdev)
+         }
+         virtio_bus_cleanup_host_notifier(qbus, n);
+     }
++    trace_virtio_ioeventfd_stop_timing(vdev->name, t1 - t0, get_clock() - t1);
+ }
+ 
+ int virtio_device_grab_ioeventfd(VirtIODevice *vdev)
+diff --git a/migration/colo.c b/migration/colo.c
+index 9b0795a83d..9357179f46 100644
+--- a/migration/colo.c
++++ b/migration/colo.c
+@@ -453,7 +453,7 @@ static int colo_do_checkpoint_transaction(MigrationState *s,
+     MigPendingData pending = {};
+     int64_t stop_ts, save_ts, save_us;
+     int64_t lap_ts, repl_us, ram_us, send_us, recv_wait_us, compare_us;
+-    int64_t loaded_wait_us;
++    int64_t loaded_wait_us, stop_begin_ts, start_ts;
+     int ret = -1;
+ 
+     if (colo_loaded_pending) {
+@@ -487,6 +487,7 @@ static int colo_do_checkpoint_transaction(MigrationState *s,
+         bql_unlock();
+         goto out;
+     }
++    stop_begin_ts = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
+     vm_stop_force_state(RUN_STATE_COLO);
+     stop_ts = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
+     bql_unlock();
+@@ -601,7 +602,10 @@ static int colo_do_checkpoint_transaction(MigrationState *s,
+     ret = 0;
+ 
+     bql_lock();
++    start_ts = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
+     vm_start();
++    trace_colo_checkpoint_primary_stopstart(stop_ts - stop_begin_ts,
++            qemu_clock_get_us(QEMU_CLOCK_REALTIME) - start_ts);
+     bql_unlock();
+     trace_colo_vm_state_change("stop", "run");
+     trace_colo_checkpoint_primary(bioc->usage, save_us,
+diff --git a/migration/trace-events b/migration/trace-events
+index 2532d1840f..1f59b438e3 100644
+--- a/migration/trace-events
++++ b/migration/trace-events
+@@ -350,6 +350,7 @@ colo_checkpoint_primary(uint64_t vmsd_bytes, int64_t save_us, int64_t downtime_u
+ colo_checkpoint_secondary(uint64_t vmsd_bytes, int64_t load_us, int64_t downtime_us) "vmsd_bytes=%" PRIu64 " load_us=%" PRIi64 " downtime_us=%" PRIi64
+ colo_checkpoint_primary_breakdown(int64_t repl_us, int64_t save_us, int64_t ram_us, int64_t send_us, int64_t recv_wait_us, int64_t compare_us, int64_t loaded_wait_us) "repl_us=%" PRIi64 " save_us=%" PRIi64 " ram_us=%" PRIi64 " send_us=%" PRIi64 " recv_wait_us=%" PRIi64 " compare_us=%" PRIi64 " loaded_wait_us=%" PRIi64
+ colo_checkpoint_primary_loaded_late(int64_t wait_us) "wait_us=%" PRIi64
++colo_checkpoint_primary_stopstart(int64_t stop_us, int64_t start_us) "stop_us=%" PRIi64 " start_us=%" PRIi64
+ colo_checkpoint_secondary_mr(uint64_t reset_updates, uint64_t load_updates, int64_t commit_us) "reset_updates=%" PRIu64 " load_updates=%" PRIu64 " commit_us=%" PRIi64
+ colo_checkpoint_secondary_breakdown(int64_t wait_us, int64_t ram_us, int64_t devstate_us, int64_t lock_us, int64_t reset_us, int64_t flush_us, int64_t load_us, int64_t repl_us, int64_t filters_us, int64_t start_us) "wait_us=%" PRIi64 " ram_us=%" PRIi64 " devstate_us=%" PRIi64 " lock_us=%" PRIi64 " reset_us=%" PRIi64 " flush_us=%" PRIi64 " load_us=%" PRIi64 " repl_us=%" PRIi64 " filters_us=%" PRIi64 " start_us=%" PRIi64
+ 
+diff --git a/system/cpus.c b/system/cpus.c
+index 97e5a5edee..149d926d77 100644
+--- a/system/cpus.c
++++ b/system/cpus.c
+@@ -297,6 +297,7 @@ static int do_vm_stop(RunState state, bool send_stop)
+ {
+     int ret = 0;
+     RunState oldstate = runstate_get();
++    int64_t t0 = get_clock(), t1 = t0, t2 = t0, t3;
+ 
+     if (runstate_is_live(oldstate)) {
+         vm_was_suspended = (oldstate == RUN_STATE_SUSPENDED);
+@@ -305,19 +306,23 @@ static int do_vm_stop(RunState state, bool send_stop)
+         if (oldstate == RUN_STATE_RUNNING) {
+             pause_all_vcpus();
+         }
++        t1 = get_clock();
+         ret = vm_state_notify(0, state);
+         if (send_stop) {
+             qapi_event_send_stop();
+         }
++        t2 = get_clock();
+     }
+ 
+     bdrv_drain_all();
++    t3 = get_clock();
+     /*
+      * Even if vm_state_notify() return failure,
+      * it would be better to flush as before.
+      */
+     ret |= bdrv_flush_all();
+     trace_vm_stop_flush_all(ret);
++    trace_vm_stop_timing(t1 - t0, t2 - t1, t3 - t2, get_clock() - t3);
+ 
+     return ret;
+ }
+@@ -767,6 +772,7 @@ int vm_prepare_start(bool step_pending)
+     int ret = vm_was_suspended ? 1 : 0;
+     RunState state = vm_was_suspended ? RUN_STATE_SUSPENDED : RUN_STATE_RUNNING;
+     RunState requested;
++    int64_t t0 = get_clock(), t1;
+ 
+     qemu_vmstop_requested(&requested);
+     if (runstate_is_running() && requested == RUN_STATE__MAX) {
+@@ -795,15 +801,20 @@ int vm_prepare_start(bool step_pending)
+ 
+     cpu_enable_ticks();
+     runstate_set(state);
++    t1 = get_clock();
+     vm_state_notify(1, state);
+     vm_was_suspended = false;
++    trace_vm_start_timing(t1 - t0, get_clock() - t1);
+     return ret;
+ }
+ 
+ void vm_start(void)
+ {
+     if (!vm_prepare_start(false)) {
++        int64_t t = get_clock();
++
+         resume_all_vcpus();
++        trace_vm_start_resume(get_clock() - t);
+     }
+ }
+ 
+diff --git a/system/memory.c b/system/memory.c
+index 61e11f6cb7..ae30a10fb5 100644
+--- a/system/memory.c
++++ b/system/memory.c
+@@ -1160,6 +1160,10 @@ void memory_region_transaction_commit(void)
+ 
+     --memory_region_transaction_depth;
+     if (!memory_region_transaction_depth) {
++        int64_t t = get_clock();
++        bool full = memory_region_update_pending;
++        bool any = memory_region_update_pending || ioeventfd_update_pending;
++
+         if (memory_region_update_pending) {
+             memory_region_commit_updates++;
+             flatviews_reset();
+@@ -1180,6 +1184,9 @@ void memory_region_transaction_commit(void)
+             }
+             ioeventfd_update_pending = false;
+         }
++        if (any) {
++            trace_memory_region_commit_timing(full, get_clock() - t);
++        }
+    }
+ }
+ 
+diff --git a/system/runstate.c b/system/runstate.c
+index 3c8693ccf3..867545bf03 100644
+--- a/system/runstate.c
++++ b/system/runstate.c
+@@ -359,9 +359,16 @@ void qemu_del_vm_change_state_handler(VMChangeStateEntry *e)
+     g_free(e);
+ }
+ 
++/* for the vm_state_notify_handler trace: which handler took the time */
++static void *vm_state_cb_ptr(VMChangeStateEntry *e)
++{
++    return e->cb ? (void *)e->cb : (void *)e->cb_ret;
++}
++
+ int vm_state_notify(bool running, RunState state)
+ {
+     VMChangeStateEntry *e, *next;
++    bool timing = trace_event_get_state_backends(TRACE_VM_STATE_NOTIFY_HANDLER);
+     int ret = 0;
+ 
+     trace_vm_state_notify(running, state, RunState_str(state));
+@@ -374,6 +381,8 @@ int vm_state_notify(bool running, RunState state)
+         }
+ 
+         QTAILQ_FOREACH_SAFE(e, &vm_change_state_head, entries, next) {
++            int64_t t = timing ? get_clock() : 0;
++
+             if (e->cb) {
+                 e->cb(e->opaque, running, state);
+             } else if (e->cb_ret) {
+@@ -385,6 +394,11 @@ int vm_state_notify(bool running, RunState state)
+                  */
+                 e->cb_ret(e->opaque, running, state);
+             }
++            if (timing) {
++                trace_vm_state_notify_handler(running, vm_state_cb_ptr(e),
++                                              (void *)vm_state_notify,
++                                              get_clock() - t);
++            }
+         }
+     } else {
+         QTAILQ_FOREACH_REVERSE_SAFE(e, &vm_change_state_head, entries, next) {
+@@ -394,6 +408,8 @@ int vm_state_notify(bool running, RunState state)
+         }
+ 
+         QTAILQ_FOREACH_REVERSE_SAFE(e, &vm_change_state_head, entries, next) {
++            int64_t t = timing ? get_clock() : 0;
++
+             if (e->cb) {
+                 e->cb(e->opaque, running, state);
+             } else if (e->cb_ret) {
+@@ -404,6 +420,11 @@ int vm_state_notify(bool running, RunState state)
+                  */
+                 ret |= e->cb_ret(e->opaque, running, state);
+             }
++            if (timing) {
++                trace_vm_state_notify_handler(running, vm_state_cb_ptr(e),
++                                              (void *)vm_state_notify,
++                                              get_clock() - t);
++            }
+         }
+     }
+     return ret;
+diff --git a/system/trace-events b/system/trace-events
+index 51b4a4679a..82a9f7846b 100644
+--- a/system/trace-events
++++ b/system/trace-events
+@@ -43,9 +43,13 @@ subpage_write(void *subpage, unsigned len, uint64_t addr, uint64_t value) "subpa
+ 
+ # cpus.c
+ vm_stop_flush_all(int ret) "ret %d"
++vm_stop_timing(int64_t pause_ns, int64_t notify_ns, int64_t drain_ns, int64_t flush_ns) "pause_ns=%" PRId64 " notify_ns=%" PRId64 " drain_ns=%" PRId64 " flush_ns=%" PRId64
++vm_start_timing(int64_t prep_ns, int64_t notify_ns) "prep_ns=%" PRId64 " notify_ns=%" PRId64
++vm_start_resume(int64_t ns) "ns=%" PRId64
+ 
+ # vl.c
+ vm_state_notify(int running, int reason, const char *reason_str) "running %d reason %d (%s)"
++vm_state_notify_handler(int running, void *cb, void *base, int64_t ns) "running=%d cb=%p base=%p ns=%" PRId64
+ runstate_set(int current_state, const char *current_state_str, int new_state, const char *new_state_str) "current_run_state %d (%s) new_state %d (%s)"
+ system_wakeup_request(int reason) "reason=%d"
+ qemu_system_shutdown_request(int reason) "reason=%d"
+@@ -60,3 +64,6 @@ dirtylimit_vcpu_execute(int cpu_index, int64_t sleep_time_us) "CPU[%d] sleep %"P
+ 
+ # ram-block-attributes.c
+ ram_block_attributes_state_change(uint64_t offset, uint64_t size, const char *from, const char *to) "offset 0x%"PRIx64" size 0x%"PRIx64" from '%s' to '%s'"
++
++# memory.c (timing)
++memory_region_commit_timing(int full, int64_t ns) "full=%d ns=%" PRId64
+-- 
+2.53.0
+

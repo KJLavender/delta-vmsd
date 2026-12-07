@@ -47,11 +47,15 @@ SDOWN = re.compile(r"colo_checkpoint_secondary vmsd_bytes=\d+ load_us=-?\d+ down
 # QEMU_COLO_EARLY_RESUME=1: the wait for the last VMSTATE_LOADED at the start
 # of the next checkpoint (the primary is running then)
 LATE = re.compile(r"colo_checkpoint_primary_loaded_late wait_us=(-?\d+)")
+# vm_stop_force_state() / vm_start() on the primary.  downtime_us starts after
+# the stop returns, so the guest's real pause is stop + downtime.
+STOPSTART = re.compile(r"colo_checkpoint_primary_stopstart stop_us=(-?\d+) start_us=(-?\d+)")
 
 BREAKDOWN_FIELDS = (["label", "rep", "epoch_ms", "workload", "checkpoints", "vmsd_bytes",
                      "downtime_us", "s_downtime_us", "metric", "value"]
                     + [f"p_{k}" for k in PRI_KEYS] + [f"s_{k}" for k in SEC_KEYS]
-                    + [f"s_{k}" for k in MR_KEYS] + ["p_loaded_late_us"])
+                    + [f"s_{k}" for k in MR_KEYS] + ["p_loaded_late_us", "p_stop_us", "p_start_us",
+                                                        "p_pause_us"])
 
 
 def guarded_window(patterns, fn):
@@ -77,11 +81,16 @@ def timing_window(workload, duration):
     sdown = [int(m.group(1)) for m in map(SDOWN.search, lines["secondary"]) if m]
     mr = [m.groups() for m in map(MR.search, lines["secondary"]) if m]
     late = [int(m.group(1)) for m in map(LATE.search, lines["primary"]) if m]
+    ss = [m.groups() for m in map(STOPSTART.search, lines["primary"]) if m]
     row = {"metric": metric, "value": value, "checkpoints": len(down),
            "vmsd_bytes": statistics.fmean(int(b) for b, _ in down) if down else "",
            "downtime_us": statistics.fmean(int(d) for _, d in down) if down else "",
            "s_downtime_us": statistics.fmean(sdown) if sdown else "",
            "p_loaded_late_us": statistics.fmean(late) if late else ""}
+    if ss and down:
+        row["p_stop_us"] = statistics.fmean(int(a) for a, _ in ss)
+        row["p_start_us"] = statistics.fmean(int(b) for _, b in ss)
+        row["p_pause_us"] = row["p_stop_us"] + row["downtime_us"]
     for i, k in enumerate(PRI_KEYS):
         row[f"p_{k}"] = statistics.fmean(int(g[i]) for g in pri) if pri else ""
     for i, k in enumerate(SEC_KEYS):

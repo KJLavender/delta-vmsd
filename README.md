@@ -97,6 +97,36 @@ Two 10-minute soaks with failover passed, including all disk checks and with no 
 
 To test failover inside the new window, `scripts/failover_test.py` runs a writer in the guest at 5 ms checkpoints, kills the primary after a random 5 to 15 seconds, lets the secondary take over, and then checks every block the writer used. Each block holds a sequence number, the time in nanoseconds and random bytes, so a write from the dead primary's newer epoch cannot be mistaken for one the secondary made itself. Before and after each write the writer adds a line to a log in guest RAM, which rolls back together with the checkpoint. Every block on disk must match that log. A deliberately corrupted block is caught by the check. All rounds passed: 10 with 0008, 4 without it, and 10 with 0008 and a slow secondary (only no-Nagle and 0008 on), where the secondary spends most of each cycle loading, so most kills happen while it is loading.
 
+### Fifth round: the part of the pause that was never measured
+
+Measuring `vm_stop()` and `vm_start()` showed a gap in all the numbers above. The primary's downtime trace starts after `vm_stop()` returns. But the guest is already paused inside `vm_stop()`, which then runs every device's VM state handler and drains and flushes the disks. On the fourth-round build that took about 2 ms per checkpoint, and it was never counted. Earlier builds were measured the same way, including the 44 ms at the start, so their downtimes leave out the stop too; I only profiled the stop on the fourth-round build. The comparisons still hold, because every build was measured the same way, but from here on the tables show the whole pause: `stop` plus the old `downtime`.
+
+Most of that stop time went to virtio. When the VM stops, each virtio device unregisters its ioeventfds from KVM; when it starts, it registers them again. An ioeventfd is how a guest's "there is new work in this queue" write reaches QEMU without a full exit to user space. virtio-blk also removes and re-adds its interrupt routes (irqfds). With one virtio-net and one virtio-blk, that is 16 `KVM_IOEVENTFD`, 4 `KVM_IRQFD` and 4 `KVM_SET_GSI_ROUTING` calls on every checkpoint, about 1.5 ms here. None of it is needed for a checkpoint: while the vCPUs are paused the guest cannot ring these doorbells anyway.
+
+Patch 0010 keeps the registrations in KVM during a COLO checkpoint stop on the primary. QEMU only stops handling the notifications and handles one that was already pending, as the normal stop does. On start it attaches its handlers again and checks the queues. Things to get right:
+
+- virtio-blk re-attaches its handlers after any disk drain, and `vm_stop()` drains right after the handlers run. While paused it has to stay detached, or it would take new requests while the VM is stopped.
+- A device that gets reset in between (for example a guest reboot) is fully stopped by the reset, so it takes the normal start path.
+- The secondary does not use this. It resets every device before each load, and that reset runs inside the one memory transaction from patch 0006. My first version also paused the secondary's devices; the reset then closed the ioeventfd files before the deferred transaction tried to unregister them, and QEMU aborted at the first checkpoint.
+- If the secondary dies while the primary is stopped, the primary has to restart its devices after the failover. My first version only did the light restart while COLO was still running, which would have left the devices without handlers after a failover. `failover_test.py --kill secondary` now tests this direction too.
+
+Patch 0009 adds the trace events used to find all this (`scripts/profile_stopstart.py`).
+
+Same setup, everything from the earlier rounds on in both builds (including 0008), same run, mean of 2 runs. Pause includes `vm_stop()`:
+
+| Checkpoint interval | Workload | Fourth round, all on | + keep ioeventfds |
+|---|---|---:|---:|
+| 5 ms | Idle, pause | 3.6 ms | 2.1 ms |
+| 5 ms | Apache, requests/s | 463 | 519 |
+| 5 ms | Redis (memtier), ops/s | 12,336 | 14,096 |
+| 100 ms | Idle, pause | 3.9 ms | 2.6 ms |
+| 100 ms | Apache, requests/s | 1,844 | 1,918 |
+| 100 ms | Redis (memtier), ops/s | 22,386 | 22,617 |
+
+At 100 ms most of the pause under load is copying RAM, so the gain there is small.
+
+All checks passed with 0010 on: two 10-minute soaks with failover (with virtio-serial, virtio-rng, virtio-balloon and virtio-scsi added to the VM), the reboot and VGA toggle test (the loop finished in 386 s), and 30 failover rounds at 5 ms checkpoints: 10 killing the primary, 10 killing the secondary, and 10 killing the secondary with early resume off. In that last set the primary stays stopped while the secondary loads, so most kills land while the primary's devices are paused. In every round of the last two sets the guest kept writing after the primary took over alone, so its virtqueues were working again.
+
 ## What is in the repo
 
 | Path | Contents |
@@ -111,6 +141,7 @@ To test failover inside the new window, `scripts/failover_test.py` runs a writer
 | `results/risk/` | Reboot and VGA toggle test for one transaction |
 | `results/phase3/` | Third round (skip emptying the replication disks), and its soak test logs |
 | `results/phase4/` | Fourth round (primary does not wait for "loaded"), soak and risk test logs |
+| `results/phase5/` | Fifth round (keep ioeventfds), `vm_stop()`/`vm_start()` profiles, soak, failover and risk test logs |
 
 The patches:
 
@@ -124,8 +155,10 @@ The patches:
 | 0006 | Run the secondary's reset + load in one memory transaction (turn on with `QEMU_COLO_BATCH_MR=1`), and count memory map rebuilds per checkpoint |
 | 0007 | Skip emptying the secondary's replication overlays when nothing was written since the last checkpoint (turn on with `QEMU_REPLICATION_SKIP_EMPTY=1`) |
 | 0008 | Let the primary resume once the secondary has received the state, without waiting for it to load; the secondary drains its disks until its disk checkpoint is done (turn on with `QEMU_COLO_EARLY_RESUME=1` on both sides) |
+| 0009 | Trace events that time `vm_stop()`, `vm_start()`, each VM state handler, virtio's ioeventfd changes and each KVM VM ioctl |
+| 0010 | Keep virtio ioeventfds and irqfds registered with KVM across the primary's checkpoint stops (turn on with `QEMU_COLO_LIGHT_STOP=1`) |
 
-0004 to 0008 are switched by environment variables so one binary can be compared with and without them.
+0004 to 0008 and 0010 are switched by environment variables so one binary can be compared with and without them.
 
 ## How to run it
 
@@ -149,15 +182,17 @@ You need Linux (or WSL2) with KVM, root, and the tools `ab` (apache2-utils) and 
        --epochs 5,100 --workloads idle,ab,memtier8 --reps 3 --duration 30 --out-dir results
    python3 scripts/analyze.py results
    ```
-   `scripts/run_phase1.sh`, `run_phase1b.sh`, `run_throughput.sh`, `run_phase2.sh`, `run_risk.sh`, `run_phase3.sh` and `run_phase4.sh` run the full sets. They also wait for and take a host lock (`/root/colo/HOST_BUSY`), because only one COLO pair can run on a host at a time: the pair uses fixed ports, tap devices and the guest IP.
+   `scripts/run_phase1.sh`, `run_phase1b.sh`, `run_throughput.sh`, `run_phase2.sh`, `run_risk.sh`, `run_phase3.sh`, `run_phase4.sh` and `run_phase5.sh` run the full sets. They also wait for and take a host lock (`/root/colo/HOST_BUSY`), because only one COLO pair can run on a host at a time: the pair uses fixed ports, tap devices and the guest IP.
 
 The raw trace logs (`results/raw/`, about 85 MB) are not in the repo. The scripts write them again.
 
 ## Limits
 
 - Everything ran on one PC inside WSL2 with nested KVM. Absolute times are higher than on a real server, so compare numbers within a table. The primary and secondary talk over loopback, so a real network would add transfer time.
-- Patches 0004 to 0008 are experiments for this study, not reviewed QEMU changes.
-- 0008 changes when the primary runs relative to the secondary. `scripts/failover_test.py` kills the primary at random moments and then checks the disk, but it cannot choose the exact moment. With everything on, the window where the primary already runs and the secondary is still loading is about 2 ms of a roughly 7 ms checkpoint cycle. That is why it also ran with a slow secondary, where the window covers most of the cycle. 24 random failovers with 0008 passed, which makes a problem in that window unlikely, but it does not prove there is none. The reboot and VGA toggle test for 0006 covers the cases I could think of, not every device.
+- Patches 0004 to 0010 are experiments for this study, not reviewed QEMU changes. The reboot and VGA toggle test for 0006 covers the cases I could think of, not every device.
+- Downtimes in the first four rounds leave out `vm_stop()` (see the fifth round). On the fourth-round build that was about 2 ms per checkpoint; with patch 0010 it is about 0.7 ms.
+- 0008 changes when the primary runs relative to the secondary. `scripts/failover_test.py` kills the primary at random moments and then checks the disk, but it cannot choose the exact moment. With everything on, the window where the primary already runs and the secondary is still loading is about 2 ms of a roughly 7 ms checkpoint cycle. That is why it also ran with a slow secondary, where the window covers most of the cycle. 24 random failovers with 0008 passed, which makes a problem in that window unlikely, but it does not prove there is none.
+- 0010 is only implemented for devices that use virtio's generic ioeventfd handling and for virtio-blk. Others, such as virtio-scsi, keep the normal stop. It was tested with virtio-net, virtio-blk, virtio-serial, virtio-rng, virtio-balloon and virtio-scsi present, not with vhost or iothreads.
 - 0007 relies on every write to an overlay going through that overlay's block node, which bumps its write counter. Writes made below the node, or a future change to how the counter works, would break that.
 - The guest image has Ubuntu's automatic updates turned on. They can restart Redis in the middle of a run, which drops memtier's connections. The harness now stops them after each boot (`quiet_guest()` in `scripts/harness/colo.py`), but they may have run during some earlier measurements.
 

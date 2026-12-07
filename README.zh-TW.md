@@ -97,6 +97,36 @@ replication 這一步從 2.2 ms 降到 0.1 ms 以下。跑 Apache 或 Redis 時�
 
 為了測在新的這段時間裡 failover 的情況，`scripts/failover_test.py` 在 checkpoint 間隔 5 ms 下讓 guest 一直寫磁碟，隨機等 5 到 15 秒後 kill primary，讓 secondary 接手，再檢查寫入程式用到的每一個區塊。每個區塊的內容是序號、奈秒時間和亂數，所以死掉的 primary 在較新 epoch 寫的資料，不會被誤認成 secondary 自己寫的。寫入程式在每次寫之前和寫完各在 guest 記憶體裡記一筆 log，這份 log 會跟著 checkpoint 一起回滾。磁碟上的每個區塊都必須和這份 log 對得上。故意寫壞一個區塊時，檢查程式抓得到。所有輪次都通過：開 0008 跑 10 輪、沒開跑 4 輪，以及開 0008 加上比較慢的 secondary（只開 NODELAY 和 0008）跑 10 輪。後面這組的 secondary 大部分時間都在載入，所以大部分的 kill 會發生在它載入的時候。
 
+### 第五輪：一直沒量到的那段暫停
+
+量了 `vm_stop()` 和 `vm_start()` 之後，發現上面所有數字都漏了一段。primary 的停機時間 trace 是在 `vm_stop()` 回傳之後才開始算，但 guest 在 `vm_stop()` 裡面就已經停了，之後 `vm_stop()` 還要跑每個裝置的 VM 狀態 handler、drain 並 flush 磁碟。在第四輪的版本上，這段每次 checkpoint 大約 2 ms，一直沒被算進去。更早的版本也是用同樣的方式量的，包括一開始的 44 ms，所以它們的停機時間也都沒算到 stop；只是我只在第四輪的版本上實際量過 stop 的長度。各版本之間的比較仍然成立，因為每個版本都用同樣的方式量。從這裡開始，表格改成顯示完整的暫停時間：`stop` 加上原本的 `downtime`。
+
+stop 的時間大部分花在 virtio 上。VM 停止時，每個 virtio 裝置都會把自己的 ioeventfd 從 KVM 拆掉，啟動時再註冊回去。ioeventfd 是 guest 寫入「這個 queue 有新工作了」的通知，不用整個退出到使用者空間就能傳到 QEMU。virtio-blk 另外還會拆掉再裝回它的中斷路徑（irqfd）。一個 virtio-net 加一個 virtio-blk，每次 checkpoint 就要呼叫 16 次 `KVM_IOEVENTFD`、4 次 `KVM_IRQFD`、4 次 `KVM_SET_GSI_ROUTING`，在這台機器上大約 1.5 ms。checkpoint 其實不需要這些：vCPU 停住時，guest 本來就沒辦法發出這些通知。
+
+Patch 0010 讓 primary 在 COLO checkpoint 停止時，把這些註冊留在 KVM 裡。QEMU 只是先不處理通知，並把停止前已經進來的那個通知處理掉，跟原本的 stop 一樣。啟動時再把 handler 接回去，檢查一次每個 queue。要注意的地方：
+
+- virtio-blk 在每次磁碟 drain 結束後都會把 handler 接回去，而 `vm_stop()` 在跑完 handler 之後馬上就會 drain。暫停期間它必須保持拆開，不然 VM 停著的時候它還會接新的請求。
+- 中間被 reset 的裝置（例如 guest 重開機）會被 reset 完整停止，所以啟動時走原本的流程。
+- secondary 不用這個做法。它每次載入前都會 reset 所有裝置，而這個 reset 是在 patch 0006 的單一記憶體交易裡跑的。我第一版也讓 secondary 暫停裝置，結果 reset 先把 ioeventfd 的檔案關掉，延後的交易才去拆除註冊，QEMU 在第一次 checkpoint 就 abort 了。
+- 如果 primary 停著的時候 secondary 死掉，failover 之後 primary 要能把裝置重新啟動。我第一版只在 COLO 還在跑的時候才走這個簡化的啟動流程，failover 之後裝置就會沒有 handler。現在 `failover_test.py --kill secondary` 也會測這個方向。
+
+Patch 0009 是用來找出這些問題的 trace event（`scripts/profile_stopstart.py`）。
+
+環境相同，兩個版本都開著前幾輪的全部修改（包括 0008），同一次執行，2 次平均。暫停時間包含 `vm_stop()`：
+
+| checkpoint 間隔 | workload | 第四輪全開 | + 保留 ioeventfd |
+|---|---|---:|---:|
+| 5 ms | 閒置，暫停時間 | 3.6 ms | 2.1 ms |
+| 5 ms | Apache，每秒請求數 | 463 | 519 |
+| 5 ms | Redis（memtier），每秒操作數 | 12,336 | 14,096 |
+| 100 ms | 閒置，暫停時間 | 3.9 ms | 2.6 ms |
+| 100 ms | Apache，每秒請求數 | 1,844 | 1,918 |
+| 100 ms | Redis（memtier），每秒操作數 | 22,386 | 22,617 |
+
+間隔 100 ms 且有負載時，暫停主要花在複製 RAM，所以那裡的改善很小。
+
+開著 0010 的所有檢查都通過：兩次 10 分鐘負載測試加 failover（VM 另外加了 virtio-serial、virtio-rng、virtio-balloon、virtio-scsi）、重開機和 VGA 切換測試（迴圈 386 秒跑完），以及 checkpoint 間隔 5 ms 下 30 輪 failover：10 輪 kill primary、10 輪 kill secondary、10 輪關掉 early resume 再 kill secondary。最後這組的 primary 會停著等 secondary 載入，所以大部分的 kill 會發生在 primary 的裝置暫停的時候。後兩組的每一輪，primary 自己接手之後 guest 都繼續在寫，代表它的 virtqueue 有恢復正常運作。
+
 ## Repo 內容
 
 | 路徑 | 內容 |
@@ -111,6 +141,7 @@ replication 這一步從 2.2 ms 降到 0.1 ms 以下。跑 Apache 或 Redis 時�
 | `results/risk/` | 單一交易的重開機和 VGA 切換測試 |
 | `results/phase3/` | 第三輪（沒寫入就不清空 replication 磁碟）和它的負載測試 log |
 | `results/phase4/` | 第四輪（primary 不等「載入完成」），負載測試和風險測試的 log |
+| `results/phase5/` | 第五輪（保留 ioeventfd）、`vm_stop()`/`vm_start()` 的 profile、負載、failover 和風險測試的 log |
 
 各個 patch：
 
@@ -124,8 +155,10 @@ replication 這一步從 2.2 ms 降到 0.1 ms 以下。跑 Apache 或 Redis 時�
 | 0006 | secondary 的 reset + 載入包成單一記憶體交易（用 `QEMU_COLO_BATCH_MR=1` 打開），並記錄每次 checkpoint 重建記憶體映射的次數 |
 | 0007 | 從上次 checkpoint 到現在沒有寫入時，不清空 secondary 的 replication 疊加檔（用 `QEMU_REPLICATION_SKIP_EMPTY=1` 打開） |
 | 0008 | secondary 收到狀態後 primary 就繼續跑，不等它載入完；secondary 在磁碟 checkpoint 做完前 drain 磁碟（兩邊都要設 `QEMU_COLO_EARLY_RESUME=1`） |
+| 0009 | 計時用的 trace event：`vm_stop()`、`vm_start()`、每個 VM 狀態 handler、virtio 的 ioeventfd 變動、每個 KVM VM ioctl |
+| 0010 | primary 在 checkpoint 停止時，把 virtio 的 ioeventfd 和 irqfd 留在 KVM 裡（用 `QEMU_COLO_LIGHT_STOP=1` 打開） |
 
-0004 到 0008 用環境變數開關，這樣同一個 binary 就能比較有開和沒開的差別。
+0004 到 0008 和 0010 用環境變數開關，這樣同一個 binary 就能比較有開和沒開的差別。
 
 ## 怎麼跑
 
@@ -149,15 +182,17 @@ replication 這一步從 2.2 ms 降到 0.1 ms 以下。跑 Apache 或 Redis 時�
        --epochs 5,100 --workloads idle,ab,memtier8 --reps 3 --duration 30 --out-dir results
    python3 scripts/analyze.py results
    ```
-   `scripts/run_phase1.sh`、`run_phase1b.sh`、`run_throughput.sh`、`run_phase2.sh`、`run_risk.sh`、`run_phase3.sh`、`run_phase4.sh` 會跑完整的組合。它們也會等待並取得 host 鎖（`/root/colo/HOST_BUSY`），因為一台機器同時只能跑一組 COLO：這組 VM 用的是固定的 port、tap 裝置和 guest IP。
+   `scripts/run_phase1.sh`、`run_phase1b.sh`、`run_throughput.sh`、`run_phase2.sh`、`run_risk.sh`、`run_phase3.sh`、`run_phase4.sh`、`run_phase5.sh` 會跑完整的組合。它們也會等待並取得 host 鎖（`/root/colo/HOST_BUSY`），因為一台機器同時只能跑一組 COLO：這組 VM 用的是固定的 port、tap 裝置和 guest IP。
 
 原始 trace log（`results/raw/`，約 85 MB）沒有放進 repo，重跑腳本就會重新產生。
 
 ## 限制
 
 - 全部在一台電腦的 WSL2 巢狀 KVM 裡跑，絕對時間會比真正的伺服器高，請在同一張表裡比較。primary 和 secondary 之間走 loopback，換成真實網路會多出傳輸時間。
-- Patch 0004 到 0008 是這個研究用的實驗，不是經過 QEMU 審查的修改。
-- 0008 改變了 primary 和 secondary 執行的先後。`scripts/failover_test.py` 會在隨機時間點 kill primary 再檢查磁碟，但沒辦法指定剛好在哪一刻。全部開啟時，「primary 已經在跑、secondary 還在載入」這段時間在大約 7 ms 的 checkpoint 週期裡只佔約 2 ms，所以另外用比較慢的 secondary 跑了一組，讓這段時間佔週期的大部分。開著 0008 的 24 次隨機 failover 都通過，代表這段時間出問題的可能性很低，但不能證明完全沒有。0006 的重開機和 VGA 切換測試涵蓋了我想得到的情況，不是每一種裝置都測過。
+- Patch 0004 到 0010 是這個研究用的實驗，不是經過 QEMU 審查的修改。0006 的重開機和 VGA 切換測試涵蓋了我想得到的情況，不是每一種裝置都測過。
+- 前四輪的停機時間都沒算到 `vm_stop()`（見第五輪）。在第四輪的版本上這段大約是每次 checkpoint 2 ms；開了 patch 0010 之後大約 0.7 ms。
+- 0010 只對使用 virtio 通用 ioeventfd 處理的裝置和 virtio-blk 實作，其他裝置（例如 virtio-scsi）還是走原本的 stop。測試時有 virtio-net、virtio-blk、virtio-serial、virtio-rng、virtio-balloon 和 virtio-scsi，沒有測 vhost 或 iothread。
+- 0008 改變了 primary 和 secondary 執行的先後。`scripts/failover_test.py` 會在隨機時間點 kill primary 再檢查磁碟，但沒辦法指定剛好在哪一刻。全部開啟時，「primary 已經在跑、secondary 還在載入」這段時間在大約 7 ms 的 checkpoint 週期裡只佔約 2 ms，所以另外用比較慢的 secondary 跑了一組，讓這段時間佔週期的大部分。開著 0008 的 24 次隨機 failover 都通過，代表這段時間出問題的可能性很低，但不能證明完全沒有。
 - 0007 的前提是：所有寫進疊加檔的資料都會經過那個疊加檔的 block 節點，並讓它的寫入計數增加。如果有寫入繞過這個節點，或以後 QEMU 改了這個計數的行為，這個前提就不成立。
 - guest 映像檔開著 Ubuntu 的自動更新，它可能在量測途中重啟 Redis，讓 memtier 的連線斷掉。harness 現在會在每次開機後把它停掉（`scripts/harness/colo.py` 的 `quiet_guest()`），但之前有些量測可能有被它影響。
 

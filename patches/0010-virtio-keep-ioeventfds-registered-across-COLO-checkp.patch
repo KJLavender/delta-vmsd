@@ -1,0 +1,289 @@
+From 1abef2f130dcbe27dfa447322ed86440655abd42 Mon Sep 17 00:00:00 2001
+From: KJLavender <eric040986@gmail.com>
+Date: Mon, 7 Dec 2026 07:27:24 +0800
+Subject: [PATCH 10/10] virtio: keep ioeventfds registered across COLO
+ checkpoint stops (experiment)
+
+On every COLO checkpoint the primary stops and restarts the VM.  The
+normal stop unregisters each virtqueue's ioeventfd from KVM (MMIO and
+PIO notify addresses) and virtio-blk also tears down its irqfds; the
+start registers them again.  With virtio-net and virtio-blk that is 16
+KVM_IOEVENTFD, 4 KVM_IRQFD and 4 KVM_SET_GSI_ROUTING calls per
+checkpoint, about 1.5 ms in this nested setup, while the vCPUs are
+paused and the guest cannot kick anyway.
+
+For a stop to RUN_STATE_COLO on the primary, only stop handling the
+notifiers in QEMU and handle a kick that is already pending, as the
+normal stop does, and keep the KVM registrations.  The start attaches
+the handlers again and kicks the queues.  New optional VirtioDeviceClass
+hooks pause_ioeventfd/resume_ioeventfd: a generic version for devices
+that use the generic start/stop, and one for virtio-blk, whose
+drained_end must not re-attach while paused.  Devices with their own
+start/stop and no hooks (virtio-scsi) keep the normal path.
+
+A full ioeventfd stop clears the paused state, so a device that is
+reset meanwhile takes the normal start.  Resuming does not depend on
+COLO still running, so the primary restarts correctly after a failover.
+Not used on the secondary: it resets every device before each load,
+and that full stop runs inside the batched memory transaction
+(QEMU_COLO_BATCH_MR), where unregistering an ioeventfd whose fd the
+cleanup has already closed fails.
+
+Only enabled with QEMU_COLO_LIGHT_STOP=1.
+---
+ hw/block/virtio-blk.c      |  34 ++++++++++++-
+ hw/virtio/virtio-bus.c     |   1 +
+ hw/virtio/virtio.c         | 102 ++++++++++++++++++++++++++++++++++++-
+ include/hw/virtio/virtio.h |  11 ++++
+ 4 files changed, 145 insertions(+), 3 deletions(-)
+
+diff --git a/hw/block/virtio-blk.c b/hw/block/virtio-blk.c
+index 6cf6b26281..29f15d56a7 100644
+--- a/hw/block/virtio-blk.c
++++ b/hw/block/virtio-blk.c
+@@ -1450,7 +1450,8 @@ static void virtio_blk_drained_end(void *opaque)
+ {
+     VirtIOBlock *s = opaque;
+ 
+-    if (s->ioeventfd_started) {
++    /* paused for a COLO checkpoint: stay detached until resumed */
++    if (s->ioeventfd_started && !VIRTIO_DEVICE(s)->ioeventfd_paused) {
+         virtio_blk_ioeventfd_attach(s);
+     }
+ }
+@@ -1655,6 +1656,35 @@ static void virtio_blk_ioeventfd_stop_vq_bh(void *opaque)
+     virtio_queue_host_notifier_read(host_notifier);
+ }
+ 
++/*
++ * COLO checkpoint stop: stop handling the virtqueue notifiers but keep the
++ * ioeventfds and irqfds registered (see virtio_light_pause_ok()).
++ * vm_stop() drains in-flight I/O afterwards.  Context: BQL held
++ */
++static void virtio_blk_pause_ioeventfd(VirtIODevice *vdev)
++{
++    VirtIOBlock *s = VIRTIO_BLK(vdev);
++
++    if (!s->ioeventfd_started || blk_in_drain(s->conf.conf.blk)) {
++        return;     /* not attached */
++    }
++    for (unsigned i = 0; i < s->conf.num_queues; i++) {
++        aio_wait_bh_oneshot(s->vq_aio_context[i], virtio_blk_ioeventfd_stop_vq_bh,
++                            virtio_get_queue(vdev, i));
++    }
++}
++
++/* Context: BQL held */
++static void virtio_blk_resume_ioeventfd(VirtIODevice *vdev)
++{
++    VirtIOBlock *s = VIRTIO_BLK(vdev);
++
++    /* if drained now, virtio_blk_drained_end() attaches later */
++    if (s->ioeventfd_started && !blk_in_drain(s->conf.conf.blk)) {
++        virtio_blk_ioeventfd_attach(s);
++    }
++}
++
+ /* Context: BQL held */
+ static void virtio_blk_stop_ioeventfd(VirtIODevice *vdev)
+ {
+@@ -1949,6 +1979,8 @@ static void virtio_blk_class_init(ObjectClass *klass, const void *data)
+     vdc->load = virtio_blk_load_device;
+     vdc->start_ioeventfd = virtio_blk_start_ioeventfd;
+     vdc->stop_ioeventfd = virtio_blk_stop_ioeventfd;
++    vdc->pause_ioeventfd = virtio_blk_pause_ioeventfd;
++    vdc->resume_ioeventfd = virtio_blk_resume_ioeventfd;
+ }
+ 
+ static const TypeInfo virtio_blk_info = {
+diff --git a/hw/virtio/virtio-bus.c b/hw/virtio/virtio-bus.c
+index 9b545acda3..11c190d0fd 100644
+--- a/hw/virtio/virtio-bus.c
++++ b/hw/virtio/virtio-bus.c
+@@ -264,6 +264,7 @@ void virtio_bus_stop_ioeventfd(VirtioBusState *bus)
+         vdc->stop_ioeventfd(vdev);
+     }
+     bus->ioeventfd_started = false;
++    virtio_bus_get_device(bus)->ioeventfd_paused = false;
+ }
+ 
+ bool virtio_bus_ioeventfd_enabled(VirtioBusState *bus)
+diff --git a/hw/virtio/virtio.c b/hw/virtio/virtio.c
+index de9b31782b..7738b7ddbd 100644
+--- a/hw/virtio/virtio.c
++++ b/hw/virtio/virtio.c
+@@ -26,6 +26,7 @@
+ #include "hw/virtio/virtio.h"
+ #include "hw/virtio/vhost.h"
+ #include "migration/qemu-file-types.h"
++#include "migration/colo.h"
+ #include "qemu/atomic.h"
+ #include "hw/virtio/virtio-bus.h"
+ #include "hw/core/qdev-properties.h"
+@@ -3805,12 +3806,58 @@ void virtio_cleanup(VirtIODevice *vdev)
+     qemu_del_vm_change_state_handler(vdev->vmstate);
+ }
+ 
++static void virtio_device_pause_ioeventfd_impl(VirtIODevice *vdev);
++static void virtio_device_stop_ioeventfd_impl(VirtIODevice *vdev);
++
++/*
++ * A COLO checkpoint stops and restarts the VM every few milliseconds.  The
++ * normal stop unregisters every virtqueue's ioeventfd from KVM and the start
++ * registers it again; in KVM each of those waits for an SRCU grace period,
++ * about 1 ms per checkpoint for virtio-net + virtio-blk here.  While the
++ * vCPUs are paused the guest cannot kick, so it is enough that QEMU stops
++ * handling the notifiers and handles what was already pending, as the
++ * normal stop does.  Primary only: the secondary resets every device before
++ * each load, and that full stop runs inside the batched memory transaction
++ * (QEMU_COLO_BATCH_MR), where unregistering an ioeventfd whose fd the
++ * cleanup has already closed fails.  Experimental: QEMU_COLO_LIGHT_STOP=1.
++ */
++static bool virtio_light_pause_ok(VirtIODevice *vdev, bool pause)
++{
++    static int light = -1;
++    VirtioDeviceClass *vdc = VIRTIO_DEVICE_GET_CLASS(vdev);
++    VirtioBusState *bus = VIRTIO_BUS(qdev_get_parent_bus(DEVICE(vdev)));
++
++    if (light < 0) {
++        light = getenv("QEMU_COLO_LIGHT_STOP") != NULL;
++    }
++    /*
++     * Resuming a paused device must not depend on COLO still running: after
++     * a failover the primary restarts with its ioeventfds still started, and
++     * the normal start would then do nothing.
++     */
++    if (pause && (!light || !migration_in_colo_state())) {
++        return false;
++    }
++    if (!bus->ioeventfd_started || bus->ioeventfd_grabbed ||
++        !vdc->pause_ioeventfd || !vdc->resume_ioeventfd) {
++        return false;
++    }
++    /* the generic pause only matches the generic start/stop */
++    return vdc->pause_ioeventfd != virtio_device_pause_ioeventfd_impl ||
++           vdc->stop_ioeventfd == virtio_device_stop_ioeventfd_impl;
++}
++
+ static int virtio_vmstate_change(void *opaque, bool running, RunState state)
+ {
+     VirtIODevice *vdev = opaque;
+     BusState *qbus = qdev_get_parent_bus(DEVICE(vdev));
+     VirtioBusClass *k = VIRTIO_BUS_GET_CLASS(qbus);
++    VirtioDeviceClass *vdc = VIRTIO_DEVICE_GET_CLASS(vdev);
+     bool backend_run = running && virtio_device_started(vdev, vdev->status);
++    bool light_pause = !running && state == RUN_STATE_COLO &&
++                       virtio_light_pause_ok(vdev, true);
++    bool light_resume = backend_run && vdev->ioeventfd_paused &&
++                        virtio_light_pause_ok(vdev, false);
+     int64_t t0 = get_clock(), t1, t2;
+     int ret = 0;
+     vdev->vm_running = running;
+@@ -3820,8 +3867,18 @@ static int virtio_vmstate_change(void *opaque, bool running, RunState state)
+     }
+     t1 = get_clock();
+ 
+-    if (k->vmstate_change) {
+-        k->vmstate_change(qbus->parent, backend_run);
++    if (light_pause) {
++        vdev->ioeventfd_paused = true;
++        vdc->pause_ioeventfd(vdev);
++    } else if (light_resume) {
++        vdev->ioeventfd_paused = false;
++        vdc->resume_ioeventfd(vdev);
++    } else if (k->vmstate_change) {
++        if (vdev->ioeventfd_paused && !running) {
++            /* stopping for something else while paused: keep it paused */
++        } else {
++            k->vmstate_change(qbus->parent, backend_run);
++        }
+     }
+     t2 = get_clock();
+ 
+@@ -4536,6 +4593,45 @@ static void virtio_device_stop_ioeventfd_impl(VirtIODevice *vdev)
+     trace_virtio_ioeventfd_stop_timing(vdev->name, t1 - t0, get_clock() - t1);
+ }
+ 
++/* see virtio_light_pause_ok() */
++static void virtio_device_pause_ioeventfd_impl(VirtIODevice *vdev)
++{
++    int n;
++
++    for (n = 0; n < VIRTIO_QUEUE_MAX; n++) {
++        VirtQueue *vq = &vdev->vq[n];
++
++        if (!virtio_queue_get_num(vdev, n)) {
++            continue;
++        }
++        event_notifier_set_handler(&vq->host_notifier, NULL);
++        /* handle a kick that came in before the vCPUs stopped */
++        virtio_queue_host_notifier_read(&vq->host_notifier);
++    }
++}
++
++static void virtio_device_resume_ioeventfd_impl(VirtIODevice *vdev)
++{
++    int n;
++
++    for (n = 0; n < VIRTIO_QUEUE_MAX; n++) {
++        VirtQueue *vq = &vdev->vq[n];
++
++        if (!virtio_queue_get_num(vdev, n)) {
++            continue;
++        }
++        event_notifier_set_handler(&vq->host_notifier,
++                                   virtio_queue_host_notifier_read);
++    }
++    for (n = 0; n < VIRTIO_QUEUE_MAX; n++) {
++        VirtQueue *vq = &vdev->vq[n];
++
++        if (vq->vring.num) {
++            event_notifier_set(&vq->host_notifier);
++        }
++    }
++}
++
+ int virtio_device_grab_ioeventfd(VirtIODevice *vdev)
+ {
+     BusState *qbus = qdev_get_parent_bus(DEVICE(vdev));
+@@ -4564,6 +4660,8 @@ static void virtio_device_class_init(ObjectClass *klass, const void *data)
+     device_class_set_props(dc, virtio_properties);
+     vdc->start_ioeventfd = virtio_device_start_ioeventfd_impl;
+     vdc->stop_ioeventfd = virtio_device_stop_ioeventfd_impl;
++    vdc->pause_ioeventfd = virtio_device_pause_ioeventfd_impl;
++    vdc->resume_ioeventfd = virtio_device_resume_ioeventfd_impl;
+ 
+     vdc->legacy_features |= VIRTIO_LEGACY_FEATURES;
+ }
+diff --git a/include/hw/virtio/virtio.h b/include/hw/virtio/virtio.h
+index 8ee986b7a0..adef628a22 100644
+--- a/include/hw/virtio/virtio.h
++++ b/include/hw/virtio/virtio.h
+@@ -176,6 +176,11 @@ struct VirtIODevice
+     uint16_t device_id;
+     /* @vm_running: current VM running state via virtio_vmstate_change() */
+     bool vm_running;
++    /*
++     * Experimental (QEMU_COLO_LIGHT_STOP=1): for a COLO checkpoint stop the
++     * ioeventfds stay registered with KVM and only QEMU stops handling them.
++     */
++    bool ioeventfd_paused;
+     bool broken; /* device in invalid state, needs reset */
+     bool use_disabled_flag; /* allow use of 'disable' flag when needed */
+     bool disabled; /* device in temporarily disabled state */
+@@ -263,6 +268,12 @@ struct VirtioDeviceClass {
+     void (*guest_notifier_mask)(VirtIODevice *vdev, int n, bool mask);
+     int (*start_ioeventfd)(VirtIODevice *vdev);
+     void (*stop_ioeventfd)(VirtIODevice *vdev);
++    /*
++     * Stop / restart handling guest notifications without unregistering the
++     * ioeventfds and irqfds (see ioeventfd_paused).  Optional.
++     */
++    void (*pause_ioeventfd)(VirtIODevice *vdev);
++    void (*resume_ioeventfd)(VirtIODevice *vdev);
+     /*
+      * Called before loading queues.
+      * If the number of queues change at runtime, use @n to know the
+-- 
+2.53.0
+
