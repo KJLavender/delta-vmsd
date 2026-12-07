@@ -165,6 +165,12 @@ Two 10-minute soaks with failover, 20 failover rounds (10 killing each side) and
 
 What is left of the idle pause at 5 ms, about 1.2 ms: the stop (0.25 ms, mostly pausing the vCPUs), reading the vCPU state from KVM before the save (about 0.15 ms, needed every time), the rest of the device save (about 0.03 ms), RAM (0.21 ms), waiting for the secondary's "received" (0.18 ms), `vm_start()` (0.16 ms), and sending the state and notifying colo-compare (about 0.07 ms each). Each is small now, so further gains will be small too.
 
+### Eighth round: a dead end on the secondary
+
+The secondary's own stop took about 6.5 ms per checkpoint, almost all of it unregistering virtio ioeventfds from KVM, which is much slower there than on the primary. I thought this might be what limits throughput, because the secondary sends no packets while it is stopped. Patch 0010's approach does not work on the secondary (it resets every device before each load), so I tried running the secondary's virtio devices without ioeventfds (`COLO_SEC_ARGS="-global virtio-pci.ioeventfd=off"`, a harness option; no code change). The secondary's stop dropped to about 0.3 ms.
+
+It made things worse. With the same 5 ms delay, checkpoints came about 2.7 times as often, because the secondary's stop had been stretching every cycle while the primary kept running, and memtier dropped from 14,460 to 3,719 ops/s. Compared at about the same checkpoint rate (5 ms delay for the normal build, 13 ms with ioeventfds off), it was still slower: memtier 14,133 vs 12,878 ops/s, Apache 467 vs 342 requests/s. Without ioeventfds the secondary handles every guest notification through a full exit to QEMU, so it falls behind and colo-compare holds the primary's packets longer. So the secondary's stop was not the limit, and this change is not part of the final setup. The runs are in `results/phase8/` and `results/phase8-rate/`; soaks, failovers and the risk test passed with it.
+
 ## What is in the repo
 
 | Path | Contents |
@@ -182,6 +188,7 @@ What is left of the idle pause at 5 ms, about 1.2 ms: the stop (0.25 ms, mostly 
 | `results/phase5/` | Fifth round (keep ioeventfds), `vm_stop()`/`vm_start()` profiles, soak, failover and risk test logs |
 | `results/phase6/` | Sixth round (no flush on checkpoint stops), soak and failover logs |
 | `results/phase7/` | Seventh round (compact transport state), per-section save profiles, soak, failover and risk test logs |
+| `results/phase8/`, `results/phase8-rate/` | Eighth round (secondary without ioeventfds, not adopted) |
 
 The patches:
 

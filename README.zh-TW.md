@@ -165,6 +165,12 @@ stop 降到約 0.26 ms 之後，primary 暫停時間裡最大的一步變成存�
 
 間隔 5 ms、閒置時剩下約 1.2 ms 的暫停，分成：stop（0.25 ms，主要是暫停 vCPU）、save 前從 KVM 讀 vCPU 狀態（約 0.15 ms，每次都必須做）、其餘的裝置狀態（約 0.03 ms）、RAM（0.21 ms）、等 secondary 回「已收到」（0.18 ms）、`vm_start()`（0.16 ms），以及送出狀態和通知 colo-compare（各約 0.07 ms）。每一塊現在都很小，之後能再省的也會很有限。
 
+### 第八輪：secondary 這條路走不通
+
+secondary 自己的 stop 每次 checkpoint 約 6.5 ms，幾乎都花在把 virtio 的 ioeventfd 從 KVM 拆掉，而且這在 secondary 上比在 primary 上慢很多。我原本以為這可能是限制吞吐量的原因，因為 secondary 停著的時候不會送出任何封包。Patch 0010 的做法在 secondary 上行不通（它每次載入前都會 reset 所有裝置），所以我改成讓 secondary 的 virtio 裝置不使用 ioeventfd（`COLO_SEC_ARGS="-global virtio-pci.ioeventfd=off"`，是 harness 的選項，不用改程式）。secondary 的 stop 降到約 0.3 ms。
+
+結果反而變差。同樣設 5 ms，checkpoint 變成約 2.7 倍那麼頻繁，因為原本 secondary 的 stop 一直在拉長每個週期，而 primary 在這段時間照常執行；memtier 從每秒 14,460 次降到 3,719 次。在 checkpoint 頻率差不多的情況下比較（一般版本 5 ms，關掉 ioeventfd 的版本 13 ms），還是比較慢：memtier 14,133 對 12,878 次/秒，Apache 467 對 342 個請求/秒。沒有 ioeventfd 時，secondary 處理 guest 的每個通知都要完整退出到 QEMU，所以它跟不上，colo-compare 扣住 primary 封包的時間就更長。所以 secondary 的 stop 並不是瓶頸，這個改動也不放進最後的設定。實驗結果在 `results/phase8/` 和 `results/phase8-rate/`；用這個設定跑的負載、failover 和風險測試都有通過。
+
 ## Repo 內容
 
 | 路徑 | 內容 |
@@ -182,6 +188,7 @@ stop 降到約 0.26 ms 之後，primary 暫停時間裡最大的一步變成存�
 | `results/phase5/` | 第五輪（保留 ioeventfd）、`vm_stop()`/`vm_start()` 的 profile、負載、failover 和風險測試的 log |
 | `results/phase6/` | 第六輪（checkpoint 停止時不 flush）、負載和 failover 測試的 log |
 | `results/phase7/` | 第七輪（compact transport 狀態）、每個 section 的 save profile、負載、failover 和風險測試的 log |
+| `results/phase8/`、`results/phase8-rate/` | 第八輪（secondary 不用 ioeventfd，沒有採用） |
 
 各個 patch：
 

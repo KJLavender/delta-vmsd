@@ -1,0 +1,112 @@
+[12:52:41] failover test secnoio-kill-primary: kill primary, QEMU_COLO_BATCH_MR=1 QEMU_COLO_EARLY_RESUME=1 QEMU_COLO_LIGHT_STOP=1 QEMU_COLO_NODELAY=1 QEMU_COLO_NO_STOP_FLUSH=1 QEMU_REPLICATION_SKIP_EMPTY=1
+[12:52:41] both VMs stopped
+[12:52:42] secondary ready
+[12:52:43] COLO running (primary migrate status=colo, secondary={'last-mode': 'none', 'mode': 'secondary', 'reason': 'none'})
+[12:52:56] guest reachable over ssh
+[12:52:58] guest auto-updates: masked masked
+[12:53:14] round 1: killing primary after 10.5 s of writes
+[12:53:14] secondary took over: status=running colo={'last-mode': 'secondary', 'mode': 'none', 'reason': 'request'}
+[12:53:18] PASS round 1: guest keeps writing after failover log lines 1967 -> 4023
+[12:53:18] PASS round 1: every block matches the guest's own log blocks=1024 bad=0 writes=2069 
+[12:53:21] PASS round 1: fio write+verify after failover 1
+[12:53:21] both VMs stopped
+[12:53:21] both VMs stopped
+[12:53:22] secondary ready
+[12:53:23] COLO running (primary migrate status=colo, secondary={'last-mode': 'none', 'mode': 'secondary', 'reason': 'none'})
+[12:53:37] guest reachable over ssh
+[12:53:39] guest auto-updates: masked masked
+[12:53:52] round 2: killing primary after 10.3 s of writes
+[12:53:52] secondary took over: status=running colo={'last-mode': 'secondary', 'mode': 'none', 'reason': 'request'}
+[12:53:55] PASS round 2: guest keeps writing after failover log lines 1365 -> 2953
+[12:53:56] PASS round 2: every block matches the guest's own log blocks=1024 bad=0 writes=1534 
+[12:53:59] PASS round 2: fio write+verify after failover 1
+[12:53:59] both VMs stopped
+[12:53:59] both VMs stopped
+[12:53:59] secondary ready
+[12:54:01] COLO running (primary migrate status=colo, secondary={'last-mode': 'none', 'mode': 'secondary', 'reason': 'none'})
+[12:54:14] guest reachable over ssh
+[12:54:16] guest auto-updates: masked masked
+[12:54:26] round 3: killing primary after 6.6 s of writes
+[12:54:26] secondary took over: status=running colo={'last-mode': 'secondary', 'mode': 'none', 'reason': 'request'}
+[12:54:29] PASS round 3: guest keeps writing after failover log lines 519 -> 1725
+[12:54:30] PASS round 3: every block matches the guest's own log blocks=1024 bad=0 writes=895 
+[12:54:33] PASS round 3: fio write+verify after failover 1
+[12:54:33] both VMs stopped
+[12:54:33] both VMs stopped
+[12:54:33] secondary ready
+[12:54:35] COLO running (primary migrate status=colo, secondary={'last-mode': 'none', 'mode': 'secondary', 'reason': 'none'})
+[12:54:48] guest reachable over ssh
+[12:54:49] guest auto-updates: masked masked
+[12:54:59] round 4: killing primary after 6.8 s of writes
+[12:55:00] secondary took over: status=running colo={'last-mode': 'secondary', 'mode': 'none', 'reason': 'request'}
+[12:55:03] PASS round 4: guest keeps writing after failover log lines 903 -> 2167
+[12:55:04] PASS round 4: every block matches the guest's own log blocks=1024 bad=0 writes=1141 
+[12:55:07] PASS round 4: fio write+verify after failover 1
+[12:55:07] both VMs stopped
+[12:55:07] both VMs stopped
+[12:55:07] secondary ready
+[12:55:09] COLO running (primary migrate status=colo, secondary={'last-mode': 'none', 'mode': 'secondary', 'reason': 'none'})
+[12:55:21] guest reachable over ssh
+[12:55:23] guest auto-updates: masked masked
+[12:55:44] round 5: killing primary after 11.9 s of writes
+[12:55:44] secondary took over: status=running colo={'last-mode': 'secondary', 'mode': 'none', 'reason': 'request'}
+[12:55:47] PASS round 5: guest keeps writing after failover log lines 1241 -> 2757
+[12:55:48] PASS round 5: every block matches the guest's own log blocks=1024 bad=0 writes=1436 
+[12:55:51] PASS round 5: fio write+verify after failover 1
+[12:55:51] both VMs stopped
+[12:55:51] both VMs stopped
+[12:55:51] secondary ready
+[12:55:53] COLO running (primary migrate status=colo, secondary={'last-mode': 'none', 'mode': 'secondary', 'reason': 'none'})
+[12:56:06] guest reachable over ssh
+[12:56:08] guest auto-updates: masked masked
+[12:56:19] round 6: killing primary after 6.2 s of writes
+[12:56:19] secondary took over: status=running colo={'last-mode': 'secondary', 'mode': 'none', 'reason': 'request'}
+[12:56:22] PASS round 6: guest keeps writing after failover log lines 1487 -> 3177
+[12:56:23] PASS round 6: every block matches the guest's own log blocks=1024 bad=0 writes=1648 
+[12:56:26] PASS round 6: fio write+verify after failover 1
+[12:56:27] both VMs stopped
+[12:56:27] both VMs stopped
+[12:56:27] secondary ready
+[12:56:28] COLO running (primary migrate status=colo, secondary={'last-mode': 'none', 'mode': 'secondary', 'reason': 'none'})
+[12:56:41] guest reachable over ssh
+[12:56:43] guest auto-updates: masked masked
+[12:56:54] round 7: killing primary after 8.5 s of writes
+[12:56:54] secondary took over: status=running colo={'last-mode': 'secondary', 'mode': 'none', 'reason': 'request'}
+[12:56:58] PASS round 7: guest keeps writing after failover log lines 1167 -> 2633
+[12:56:59] PASS round 7: every block matches the guest's own log blocks=1024 bad=0 writes=1373 
+[12:57:02] PASS round 7: fio write+verify after failover 1
+[12:57:02] both VMs stopped
+[12:57:02] both VMs stopped
+[12:57:02] secondary ready
+[12:57:03] COLO running (primary migrate status=colo, secondary={'last-mode': 'none', 'mode': 'secondary', 'reason': 'none'})
+[12:57:16] guest reachable over ssh
+[12:57:18] guest auto-updates: masked masked
+[12:57:32] round 8: killing primary after 10.2 s of writes
+[12:57:32] secondary took over: status=running colo={'last-mode': 'secondary', 'mode': 'none', 'reason': 'request'}
+[12:57:35] PASS round 8: guest keeps writing after failover log lines 1237 -> 2737
+[12:57:36] PASS round 8: every block matches the guest's own log blocks=1024 bad=0 writes=1430 
+[12:57:39] PASS round 8: fio write+verify after failover 1
+[12:57:40] both VMs stopped
+[12:57:40] both VMs stopped
+[12:57:40] secondary ready
+[12:57:41] COLO running (primary migrate status=colo, secondary={'last-mode': 'none', 'mode': 'secondary', 'reason': 'none'})
+[12:57:54] guest reachable over ssh
+[12:57:56] guest auto-updates: masked masked
+[12:58:05] round 9: killing primary after 5.9 s of writes
+[12:58:05] secondary took over: status=running colo={'last-mode': 'secondary', 'mode': 'none', 'reason': 'request'}
+[12:58:08] PASS round 9: guest keeps writing after failover log lines 757 -> 1945
+[12:58:09] PASS round 9: every block matches the guest's own log blocks=1024 bad=0 writes=1006 
+[12:58:12] PASS round 9: fio write+verify after failover 1
+[12:58:12] both VMs stopped
+[12:58:12] both VMs stopped
+[12:58:13] secondary ready
+[12:58:14] COLO running (primary migrate status=colo, secondary={'last-mode': 'none', 'mode': 'secondary', 'reason': 'none'})
+[12:58:28] guest reachable over ssh
+[12:58:29] guest auto-updates: masked masked
+[12:58:45] round 10: killing primary after 12.8 s of writes
+[12:58:45] secondary took over: status=running colo={'last-mode': 'secondary', 'mode': 'none', 'reason': 'request'}
+[12:58:49] PASS round 10: guest keeps writing after failover log lines 2335 -> 4441
+[12:58:49] PASS round 10: every block matches the guest's own log blocks=1024 bad=0 writes=2278 
+[12:58:52] PASS round 10: fio write+verify after failover 1
+[12:58:53] both VMs stopped
+[12:58:53] FAILOVER secnoio-kill-primary PASSED

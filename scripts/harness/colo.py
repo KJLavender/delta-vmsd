@@ -216,7 +216,12 @@ def vm_cmd(role, cfg):
         cmd += ["-netdev", f"tap,id=hn1,ifname={tap}2,script=no,downscript=no,vhost=off,queues={q}",
                 "-device", f"virtio-net-pci,id=e1,netdev=hn1,mac=52:54:00:12:34:57,mq=on,"
                            f"vectors={2 * q + 2}"]
-    return cmd + extra_devices(cfg.get("extra"))
+    cmd += extra_devices(cfg.get("extra"))
+    # extra QEMU arguments for the secondary only, e.g.
+    # COLO_SEC_ARGS="-global virtio-pci.ioeventfd=off"
+    if role == "secondary" and os.environ.get("COLO_SEC_ARGS"):
+        cmd += shlex.split(os.environ["COLO_SEC_ARGS"])
+    return cmd
 
 
 def pid_of(role):
