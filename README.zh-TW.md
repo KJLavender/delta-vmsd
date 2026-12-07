@@ -144,6 +144,27 @@ Patch 0009 是用來找出這些問題的 trace event（`scripts/profile_stopsta
 
 兩次 10 分鐘負載測試加 failover，以及 checkpoint 間隔 5 ms 下 20 輪 failover（兩邊各 kill 10 次）都通過，所有磁碟檢查也都通過。
 
+### 第七輪：論文的做法，往下一層用
+
+stop 降到約 0.26 ms 之後，primary 暫停時間裡最大的一步變成存裝置狀態（約 0.6 ms）。QEMU 內建的 `vmstate_downtime_save` trace event 可以看到每個 section 花多少時間（`scripts/profile_save.py`）：virtio-net 和 virtio-blk 各約 0.2 ms，佔了 save 的三分之二，其他裝置都在 0.02 ms 以下。
+
+論文的 patch（0002）已經讓 virtio 不再存全部 1024 個可能 queue 的 virtqueue 狀態。但每個 virtio 裝置底下的 PCI transport 還有自己一份每個 queue 的狀態（大小、是否啟用、ring 位址），這份還是把 1024 個項目全部存下來，每個裝置約 28 KB，而且是一個欄位一個欄位地存。Patch 0012 把論文的做法用在這份狀態上：新的 subsection 只帶真正存在的 queue（第一個大小為 0 的 queue 之前的所有 queue），完整的那份就不再送。接收端其他 queue 維持 reset 後的值，而送出端沒用到的 queue 也是這個值。前提是 guest 不會去設定不存在的 queue；Linux 不會這樣做。只有在論文的 `x-compact-vq-state` 打開、並設定 `QEMU_VIRTIO_COMPACT_EXTRA=1` 時才會送；接收端兩種格式都能讀。
+
+每個裝置的 save 時間從約 200 µs 降到 6 µs（virtio-net）和 2 µs（virtio-blk）。環境相同，兩個版本都開著前幾輪的全部修改，同一次執行，2 次平均：
+
+| checkpoint 間隔 | workload | 第六輪全開 | + compact transport 狀態 |
+|---|---|---:|---:|
+| 5 ms | 閒置，暫停時間 | 1.60 ms | 1.21 ms |
+| 5 ms | 閒置，存裝置狀態 | 0.58 ms | 0.19 ms |
+| 5 ms | Apache，每秒請求數 | 543 | 550 |
+| 5 ms | Redis（memtier），每秒操作數 | 15,062 | 15,715 |
+| 100 ms | 閒置，暫停時間 | 2.17 ms | 1.77 ms |
+| 100 ms | Redis（memtier），每秒操作數 | 22,950 | 23,049 |
+
+兩次 10 分鐘負載測試加 failover、20 輪 failover（兩邊各 kill 10 次），以及重開機和 VGA 切換測試都通過。重開機時 guest 會重新設定每個 queue，所以這個測試也涵蓋了 queue 狀態在兩次 checkpoint 之間改變的情況。
+
+間隔 5 ms、閒置時剩下約 1.2 ms 的暫停，分成：stop（0.25 ms，主要是暫停 vCPU）、save 前從 KVM 讀 vCPU 狀態（約 0.15 ms，每次都必須做）、其餘的裝置狀態（約 0.03 ms）、RAM（0.21 ms）、等 secondary 回「已收到」（0.18 ms）、`vm_start()`（0.16 ms），以及送出狀態和通知 colo-compare（各約 0.07 ms）。每一塊現在都很小，之後能再省的也會很有限。
+
 ## Repo 內容
 
 | 路徑 | 內容 |
@@ -160,6 +181,7 @@ Patch 0009 是用來找出這些問題的 trace event（`scripts/profile_stopsta
 | `results/phase4/` | 第四輪（primary 不等「載入完成」），負載測試和風險測試的 log |
 | `results/phase5/` | 第五輪（保留 ioeventfd）、`vm_stop()`/`vm_start()` 的 profile、負載、failover 和風險測試的 log |
 | `results/phase6/` | 第六輪（checkpoint 停止時不 flush）、負載和 failover 測試的 log |
+| `results/phase7/` | 第七輪（compact transport 狀態）、每個 section 的 save profile、負載、failover 和風險測試的 log |
 
 各個 patch：
 
@@ -176,8 +198,9 @@ Patch 0009 是用來找出這些問題的 trace event（`scripts/profile_stopsta
 | 0009 | 計時用的 trace event：`vm_stop()`、`vm_start()`、每個 VM 狀態 handler、virtio 的 ioeventfd 變動、每個 KVM VM ioctl |
 | 0010 | primary 在 checkpoint 停止時，把 virtio 的 ioeventfd 和 irqfd 留在 KVM 裡（用 `QEMU_COLO_LIGHT_STOP=1` 打開） |
 | 0011 | COLO checkpoint 停止時跳過 `vm_stop()` 的磁碟 flush（用 `QEMU_COLO_NO_STOP_FLUSH=1` 打開） |
+| 0012 | virtio-pci 每個 queue 的 transport 狀態只送存在的 queue（用 `QEMU_VIRTIO_COMPACT_EXTRA=1` 打開，需要論文的 `x-compact-vq-state`） |
 
-0004 到 0008、0010、0011 用環境變數開關，這樣同一個 binary 就能比較有開和沒開的差別。
+0004 到 0008、0010 到 0012 用環境變數開關，這樣同一個 binary 就能比較有開和沒開的差別。
 
 ## 怎麼跑
 
@@ -201,14 +224,15 @@ Patch 0009 是用來找出這些問題的 trace event（`scripts/profile_stopsta
        --epochs 5,100 --workloads idle,ab,memtier8 --reps 3 --duration 30 --out-dir results
    python3 scripts/analyze.py results
    ```
-   `scripts/run_phase1.sh`、`run_phase1b.sh`、`run_throughput.sh`、`run_phase2.sh`、`run_risk.sh`、`run_phase3.sh`、`run_phase4.sh`、`run_phase5.sh`、`run_phase6.sh` 會跑完整的組合。它們也會等待並取得 host 鎖（`/root/colo/HOST_BUSY`），因為一台機器同時只能跑一組 COLO：這組 VM 用的是固定的 port、tap 裝置和 guest IP。
+   `scripts/run_phase1.sh`、`run_phase1b.sh`、`run_throughput.sh`、`run_phase2.sh`、`run_risk.sh`、`run_phase3.sh`、`run_phase4.sh`、`run_phase5.sh`、`run_phase6.sh`、`run_phase7.sh` 會跑完整的組合。它們也會等待並取得 host 鎖（`/root/colo/HOST_BUSY`），因為一台機器同時只能跑一組 COLO：這組 VM 用的是固定的 port、tap 裝置和 guest IP。
 
 原始 trace log（`results/raw/`，約 85 MB）沒有放進 repo，重跑腳本就會重新產生。
 
 ## 限制
 
 - 全部在一台電腦的 WSL2 巢狀 KVM 裡跑，絕對時間會比真正的伺服器高，請在同一張表裡比較。primary 和 secondary 之間走 loopback，換成真實網路會多出傳輸時間。
-- Patch 0004 到 0011 是這個研究用的實驗，不是經過 QEMU 審查的修改。
+- Patch 0004 到 0012 是這個研究用的實驗，不是經過 QEMU 審查的修改。
+- 0012 和論文的 patch 一樣，假設 guest 不會去設定裝置沒有的 queue。這種寫入不會被複製到 secondary。
 - 0011 的前提是 COLO 的故障模型：一台主機故障，另一台繼續跑。如果兩台主機同時斷電，guest 沒 flush 過的寫入可能會遺失（這本來就是 guest 要預期的），但磁碟映像檔也不會再在每次 checkpoint 時 flush。0006 的重開機和 VGA 切換測試涵蓋了我想得到的情況，不是每一種裝置都測過。
 - 前四輪的停機時間都沒算到 `vm_stop()`（見第五輪）。在第四輪的版本上這段大約是每次 checkpoint 2 ms；開了 patch 0010 之後大約 0.7 ms。
 - 0010 只對使用 virtio 通用 ioeventfd 處理的裝置和 virtio-blk 實作，其他裝置（例如 virtio-scsi）還是走原本的 stop。測試時有 virtio-net、virtio-blk、virtio-serial、virtio-rng、virtio-balloon 和 virtio-scsi，沒有測 vhost 或 iothread。

@@ -144,6 +144,27 @@ Same setup, everything from the earlier rounds on in both builds, same run, mean
 
 Two 10-minute soaks with failover and 20 failover rounds at 5 ms checkpoints (10 killing each side) passed, including every disk check.
 
+### Seventh round: the thesis idea, one layer down
+
+With the stop down to about 0.26 ms, saving the device state (about 0.6 ms) was the largest step left in the primary's pause. QEMU's own `vmstate_downtime_save` trace event gives the time per section (`scripts/profile_save.py`): virtio-net and virtio-blk took about 0.2 ms each, two thirds of the save, while every other device took under 0.02 ms.
+
+The thesis patch (0002) already stopped virtio from saving the virtqueue state of all 1024 possible queues. But the PCI transport under each virtio device has its own copy of per-queue state (size, enabled, ring addresses), and it still saved all 1024 entries, about 28 KB per device, field by field. Patch 0012 applies the thesis idea to that state: a new subsection carries only the queues that exist (all queues before the first one with size 0), and the full one is no longer sent. On the receiving side the other queues keep their reset values, which is also what an unused queue has on the sending side. This only holds if the guest never programs a queue that does not exist; Linux does not. It is sent only with the thesis's `x-compact-vq-state` on and `QEMU_VIRTIO_COMPACT_EXTRA=1`; the receiving side accepts either form.
+
+Per-device save time went from about 200 µs to 6 µs (virtio-net) and 2 µs (virtio-blk). Same setup, everything from the earlier rounds on in both builds, same run, mean of 2 runs:
+
+| Checkpoint interval | Workload | Sixth round, all on | + compact transport state |
+|---|---|---:|---:|
+| 5 ms | Idle, pause | 1.60 ms | 1.21 ms |
+| 5 ms | Idle, device-state save | 0.58 ms | 0.19 ms |
+| 5 ms | Apache, requests/s | 543 | 550 |
+| 5 ms | Redis (memtier), ops/s | 15,062 | 15,715 |
+| 100 ms | Idle, pause | 2.17 ms | 1.77 ms |
+| 100 ms | Redis (memtier), ops/s | 22,950 | 23,049 |
+
+Two 10-minute soaks with failover, 20 failover rounds (10 killing each side) and the reboot and VGA toggle test passed. A reboot makes the guest set up every queue again, so the test covers queue state changing between checkpoints.
+
+What is left of the idle pause at 5 ms, about 1.2 ms: the stop (0.25 ms, mostly pausing the vCPUs), reading the vCPU state from KVM before the save (about 0.15 ms, needed every time), the rest of the device save (about 0.03 ms), RAM (0.21 ms), waiting for the secondary's "received" (0.18 ms), `vm_start()` (0.16 ms), and sending the state and notifying colo-compare (about 0.07 ms each). Each is small now, so further gains will be small too.
+
 ## What is in the repo
 
 | Path | Contents |
@@ -160,6 +181,7 @@ Two 10-minute soaks with failover and 20 failover rounds at 5 ms checkpoints (10
 | `results/phase4/` | Fourth round (primary does not wait for "loaded"), soak and risk test logs |
 | `results/phase5/` | Fifth round (keep ioeventfds), `vm_stop()`/`vm_start()` profiles, soak, failover and risk test logs |
 | `results/phase6/` | Sixth round (no flush on checkpoint stops), soak and failover logs |
+| `results/phase7/` | Seventh round (compact transport state), per-section save profiles, soak, failover and risk test logs |
 
 The patches:
 
@@ -176,8 +198,9 @@ The patches:
 | 0009 | Trace events that time `vm_stop()`, `vm_start()`, each VM state handler, virtio's ioeventfd changes and each KVM VM ioctl |
 | 0010 | Keep virtio ioeventfds and irqfds registered with KVM across the primary's checkpoint stops (turn on with `QEMU_COLO_LIGHT_STOP=1`) |
 | 0011 | Skip `vm_stop()`'s disk flush for COLO checkpoint stops (turn on with `QEMU_COLO_NO_STOP_FLUSH=1`) |
+| 0012 | Send the virtio-pci per-queue transport state only for queues that exist (turn on with `QEMU_VIRTIO_COMPACT_EXTRA=1`, needs the thesis's `x-compact-vq-state`) |
 
-0004 to 0008, 0010 and 0011 are switched by environment variables so one binary can be compared with and without them.
+0004 to 0008 and 0010 to 0012 are switched by environment variables so one binary can be compared with and without them.
 
 ## How to run it
 
@@ -201,14 +224,15 @@ You need Linux (or WSL2) with KVM, root, and the tools `ab` (apache2-utils) and 
        --epochs 5,100 --workloads idle,ab,memtier8 --reps 3 --duration 30 --out-dir results
    python3 scripts/analyze.py results
    ```
-   `scripts/run_phase1.sh`, `run_phase1b.sh`, `run_throughput.sh`, `run_phase2.sh`, `run_risk.sh`, `run_phase3.sh`, `run_phase4.sh`, `run_phase5.sh` and `run_phase6.sh` run the full sets. They also wait for and take a host lock (`/root/colo/HOST_BUSY`), because only one COLO pair can run on a host at a time: the pair uses fixed ports, tap devices and the guest IP.
+   `scripts/run_phase1.sh`, `run_phase1b.sh`, `run_throughput.sh`, `run_phase2.sh`, `run_risk.sh`, `run_phase3.sh`, `run_phase4.sh`, `run_phase5.sh`, `run_phase6.sh` and `run_phase7.sh` run the full sets. They also wait for and take a host lock (`/root/colo/HOST_BUSY`), because only one COLO pair can run on a host at a time: the pair uses fixed ports, tap devices and the guest IP.
 
 The raw trace logs (`results/raw/`, about 85 MB) are not in the repo. The scripts write them again.
 
 ## Limits
 
 - Everything ran on one PC inside WSL2 with nested KVM. Absolute times are higher than on a real server, so compare numbers within a table. The primary and secondary talk over loopback, so a real network would add transfer time.
-- Patches 0004 to 0011 are experiments for this study, not reviewed QEMU changes.
+- Patches 0004 to 0012 are experiments for this study, not reviewed QEMU changes.
+- 0012, like the thesis patch, assumes the guest never programs a queue the device does not have. Such a write would not be copied to the secondary.
 - 0011 assumes COLO's failure model: one host fails and the other one carries on. If both hosts lose power at once, writes the guest never flushed can be lost, which a guest has to expect anyway, but the disk images are also not flushed at each checkpoint any more. The reboot and VGA toggle test for 0006 covers the cases I could think of, not every device.
 - Downtimes in the first four rounds leave out `vm_stop()` (see the fifth round). On the fourth-round build that was about 2 ms per checkpoint; with patch 0010 it is about 0.7 ms.
 - 0008 changes when the primary runs relative to the secondary. `scripts/failover_test.py` kills the primary at random moments and then checks the disk, but it cannot choose the exact moment. With everything on, the window where the primary already runs and the secondary is still loading is about 2 ms of a roughly 7 ms checkpoint cycle. That is why it also ran with a slow secondary, where the window covers most of the cycle. 24 random failovers with 0008 passed, which makes a problem in that window unlikely, but it does not prove there is none.

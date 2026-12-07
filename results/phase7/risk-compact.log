@@ -1,0 +1,34 @@
+[12:03:38] risk test compact: NODELAY=1 BATCH_MR=1 build=/root/colo/qemu-delta/build
+[12:03:38] both VMs stopped
+[12:03:38] secondary ready
+[12:03:40] COLO running (primary migrate status=colo, secondary={'last-mode': 'none', 'mode': 'secondary', 'reason': 'none'})
+[12:03:52] guest reachable over ssh
+[12:03:54] guest auto-updates: masked masked
+[12:03:55] PASS start: services units=['active', 'active'] redis=True http=200
+[12:04:16] PASS start: fio write+verify 1
+[12:04:32] reboot 1: guest back after 13 s
+[12:04:32] PASS reboot 1: COLO still running ('colo', 'secondary')
+[12:04:33] PASS reboot1: services units=['active', 'active'] redis=True http=200
+[12:04:54] PASS reboot 1: fio write+verify 1
+[12:05:08] reboot 2: guest back after 12 s
+[12:05:08] PASS reboot 2: COLO still running ('colo', 'secondary')
+[12:05:09] PASS reboot2: services units=['active', 'active'] redis=True http=200
+[12:05:30] PASS reboot 2: fio write+verify 1
+[12:05:46] reboot 3: guest back after 13 s
+[12:05:46] PASS reboot 3: COLO still running ('colo', 'secondary')
+[12:05:47] PASS reboot3: services units=['active', 'active'] redis=True http=200
+[12:06:08] PASS reboot 3: fio write+verify 1
+[12:06:08] x-checkpoint-delay = 20 ms
+[12:07:28] PASS toggle: fio write+verify 1
+[12:12:36] toggle: finished of 6000 rounds after 387 s
+[12:12:36] PASS toggle: loop finished, VGA memory decode back on COMMAND=0103
+[12:12:36] PASS toggle: COLO still running ('colo', 'secondary')
+[12:12:38] PASS toggle: services units=['active', 'active'] redis=True http=200
+[12:12:38] x-checkpoint-delay = 100 ms
+[12:12:42] secondary took over: status=running colo={'last-mode': 'secondary', 'mode': 'none', 'reason': 'request'}
+[12:12:43] PASS failover: redis key from before the reboots 
+[12:12:43] PASS failover: file written before failover intact 
+[12:12:43] PASS failover: services units=['active', 'active'] redis=True http=200
+[12:13:04] PASS failover: fio write+verify 1
+[12:13:04] both VMs stopped
+[12:13:04] RISK compact PASSED

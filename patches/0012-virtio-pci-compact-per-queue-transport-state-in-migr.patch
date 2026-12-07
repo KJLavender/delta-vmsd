@@ -1,0 +1,163 @@
+From 84a4689d33ad1cc2e60489e71002dda6f1e114d5 Mon Sep 17 00:00:00 2001
+From: KJLavender <eric040986@gmail.com>
+Date: Mon, 7 Dec 2026 11:16:57 +0800
+Subject: [PATCH] virtio-pci: compact per-queue transport state in migration
+ (experiment)
+
+The "virtio_pci/modern_state" subsection carries the transport state of
+all VIRTIO_QUEUE_MAX (1024) queues, about 28 KB per device, although a
+device has only a few queues.  Saving it field by field takes about
+0.2 ms per device on every COLO checkpoint, about two thirds of the
+primary's device-state save with one virtio-net and one virtio-blk.
+
+Like the compact virtqueue state (x-compact-vq-state), add
+"virtio_pci/modern_state_compact", which carries only the queues before
+the first one with vring.num == 0, and send it instead.  The other
+queues keep their reset values on the destination, which is what an
+unused queue has on the source, as long as the guest does not program
+queues that do not exist.  The receiving side accepts either form.
+features128 gets a copy under the new name, because a subsection's name
+must start with its parent's name.
+
+Only sent with QEMU_VIRTIO_COMPACT_EXTRA=1 and x-compact-vq-state on.
+---
+ hw/virtio/virtio-pci.c         | 89 +++++++++++++++++++++++++++++++++-
+ include/hw/virtio/virtio-pci.h |  2 +
+ 2 files changed, 90 insertions(+), 1 deletion(-)
+
+diff --git a/hw/virtio/virtio-pci.c b/hw/virtio/virtio-pci.c
+index 6f5db5fc42..b8f4cf69e5 100644
+--- a/hw/virtio/virtio-pci.c
++++ b/hw/virtio/virtio-pci.c
+@@ -133,13 +133,75 @@ static const VMStateDescription vmstate_virtio_pci_modern_state_features128 = {
+     }
+ };
+ 
++/*
++ * "virtio_pci/modern_state" carries the transport state of all
++ * VIRTIO_QUEUE_MAX (1024) queues, about 28 KB per device, although only
++ * the first few exist.  Like the device's compact virtqueue state
++ * (x-compact-vq-state), the compact variant carries only the queues before
++ * the first one with vring.num == 0; the others keep their reset values
++ * on the destination, which is what an unused queue has on the source.
++ * Experimental: QEMU_VIRTIO_COMPACT_EXTRA=1 on the sending side, together
++ * with x-compact-vq-state.  The receiving side accepts either form.
++ */
++static bool virtio_pci_compact_extra(VirtIOPCIProxy *proxy)
++{
++    static int compact = -1;
++    VirtIODevice *vdev = virtio_bus_get_device(&proxy->bus);
++
++    if (compact < 0) {
++        compact = getenv("QEMU_VIRTIO_COMPACT_EXTRA") != NULL;
++    }
++    return compact && vdev && vdev->compact_vq_state;
++}
++
+ static bool virtio_pci_modern_state_needed(void *opaque)
+ {
+     VirtIOPCIProxy *proxy = opaque;
+ 
+-    return virtio_pci_modern(proxy);
++    return virtio_pci_modern(proxy) && !virtio_pci_compact_extra(proxy);
++}
++
++static bool virtio_pci_modern_state_compact_needed(void *opaque)
++{
++    VirtIOPCIProxy *proxy = opaque;
++
++    return virtio_pci_modern(proxy) && virtio_pci_compact_extra(proxy);
+ }
+ 
++static int virtio_pci_modern_state_compact_pre_save(void *opaque)
++{
++    VirtIOPCIProxy *proxy = opaque;
++    VirtIODevice *vdev = virtio_bus_get_device(&proxy->bus);
++    uint32_t i;
++
++    for (i = 0; i < VIRTIO_QUEUE_MAX; i++) {
++        if (!virtio_queue_get_num(vdev, i)) {
++            break;
++        }
++    }
++    proxy->migration_num_vqs = i;
++    return 0;
++}
++
++static bool virtio_pci_migration_num_vqs_valid(void *opaque, int version_id)
++{
++    VirtIOPCIProxy *proxy = opaque;
++
++    return proxy->migration_num_vqs <= VIRTIO_QUEUE_MAX;
++}
++
++/* a subsection's name must start with its parent's name */
++static const VMStateDescription vmstate_virtio_pci_modern_state_compact_features128 = {
++    .name = "virtio_pci/modern_state_compact/features128",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .needed = &virtio_pci_modern_state_features128_needed,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32_SUB_ARRAY(guest_features, VirtIOPCIProxy, 2, 2),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
+ /*
+  * Avoid silently breaking migration should the feature space increase
+  * even more in the (far away) future
+@@ -166,6 +228,30 @@ static const VMStateDescription vmstate_virtio_pci_modern_state_sub = {
+     }
+ };
+ 
++static const VMStateDescription vmstate_virtio_pci_modern_state_compact = {
++    .name = "virtio_pci/modern_state_compact",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .needed = &virtio_pci_modern_state_compact_needed,
++    .pre_save = virtio_pci_modern_state_compact_pre_save,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32(dfselect, VirtIOPCIProxy),
++        VMSTATE_UINT32(gfselect, VirtIOPCIProxy),
++        VMSTATE_UINT32_SUB_ARRAY(guest_features, VirtIOPCIProxy, 0, 2),
++        VMSTATE_UINT32(migration_num_vqs, VirtIOPCIProxy),
++        VMSTATE_VALIDATE("migration_num_vqs <= VIRTIO_QUEUE_MAX",
++                         virtio_pci_migration_num_vqs_valid),
++        VMSTATE_STRUCT_VARRAY_UINT32(vqs, VirtIOPCIProxy, migration_num_vqs, 0,
++                                     vmstate_virtio_pci_modern_queue_state,
++                                     VirtIOPCIQueue),
++        VMSTATE_END_OF_LIST()
++    },
++    .subsections = (const VMStateDescription * const []) {
++        &vmstate_virtio_pci_modern_state_compact_features128,
++        NULL
++    }
++};
++
+ static const VMStateDescription vmstate_virtio_pci = {
+     .name = "virtio_pci",
+     .version_id = 1,
+@@ -175,6 +261,7 @@ static const VMStateDescription vmstate_virtio_pci = {
+     },
+     .subsections = (const VMStateDescription * const []) {
+         &vmstate_virtio_pci_modern_state_sub,
++        &vmstate_virtio_pci_modern_state_compact,
+         NULL
+     }
+ };
+diff --git a/include/hw/virtio/virtio-pci.h b/include/hw/virtio/virtio-pci.h
+index ee50fb0d55..37dd2c82ac 100644
+--- a/include/hw/virtio/virtio-pci.h
++++ b/include/hw/virtio/virtio-pci.h
+@@ -147,6 +147,8 @@ struct VirtIOPCIProxy {
+     uint32_t gfselect;
+     uint32_t guest_features[VIRTIO_FEATURES_NU32S];
+     VirtIOPCIQueue vqs[VIRTIO_QUEUE_MAX];
++    /* queues in "virtio_pci/modern_state_compact" (see virtio-pci.c) */
++    uint32_t migration_num_vqs;
+ 
+     VirtIOIRQFD *vector_irqfd;
+     int nvqs_with_notifiers;
+-- 
+2.53.0
+
